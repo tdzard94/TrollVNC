@@ -21,6 +21,10 @@
 
 #import <Accelerate/Accelerate.h>
 #import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
+#import <MobileCoreServices/MobileCoreServices.h>
+#import <MobileCoreServices/UTCoreTypes.h>
+#import <Vision/Vision.h>
 
 #import <arpa/inet.h>
 #import <atomic>
@@ -32,7 +36,6 @@
 #import <fcntl.h>
 #import <mach-o/dyld.h>
 #import <netinet/in.h>
-#import <netinet/tcp.h>
 #import <pthread.h>
 #import <rfb/keysym.h>
 #import <rfb/rfb.h>
@@ -51,9 +54,10 @@
 #import "PSAssistiveTouchSettingsDetail.h"
 #import "STHIDEventGenerator.h"
 #import "ScreenCapturer.h"
-
-#define LocalizedString(key, comment, bundle, table)                                                                   \
-    (NSLocalizedStringFromTableInBundle((key), (table), (bundle), (comment)) ?: (key))
+#import <UIKit/UIKit.h>
+#ifdef TV_HAVE_OPENCV
+#import "SFImageMatcher.h"
+#endif
 
 #define TVPrintError(fmt, ...)                                                                                         \
     do {                                                                                                               \
@@ -62,12 +66,9 @@
 
 #pragma mark - Options
 
-int gOrientationFixQuad = 0; // 0=0°, 1=90°CW, 2=180°, 3=270°CW
-
 static BOOL gEnabled = YES;
 static int gPort = 5901;
-static int gTvCtlPort = 0;        // port for control connections (0 = disabled)
-static NSString *gBindHost = nil; // optional bind address from CLI/config
+static int gTvCtlPort = 0; // port for control connections (0 = disabled)
 static NSString *gDesktopName = @"TrollVNC";
 static BOOL gViewOnly = NO;
 static double gKeepAliveSec = 0.0; // 15..86400
@@ -134,54 +135,6 @@ static int gRepeaterId = 12345679;
 static BOOL gUserClientNotifsEnabled = YES;
 static BOOL gUserSingleNotifsEnabled = YES;
 
-// Blocked hosts (temporary blacklist)
-static NSMutableSet<NSString *> *gBlockedHosts = nil;
-
-typedef NS_ENUM(uint8_t, TVBindHostKind) {
-    kTVBindHostKindNone = 0,
-    kTVBindHostKindIPv4,
-    kTVBindHostKindIPv6,
-    kTVBindHostKindInvalid,
-};
-
-static TVBindHostKind tvClassifyBindHost(NSString *host, in_addr_t *outIPv4, struct in6_addr *outIPv6) {
-    if (outIPv4)
-        *outIPv4 = 0;
-    if (outIPv6)
-        memset(outIPv6, 0, sizeof(*outIPv6));
-
-    if (!host || host.length == 0)
-        return kTVBindHostKindNone;
-
-    const char *cstr = [host UTF8String];
-    if (!cstr || *cstr == '\0')
-        return kTVBindHostKindNone;
-
-    struct in_addr v4;
-    if (inet_pton(AF_INET, cstr, &v4) == 1) {
-        if (outIPv4)
-            *outIPv4 = v4.s_addr;
-        return kTVBindHostKindIPv4;
-    }
-
-    char addrBuf[INET6_ADDRSTRLEN + 1];
-    const char *pct = strchr(cstr, '%');
-    size_t copyLen = pct ? (size_t)(pct - cstr) : strlen(cstr);
-    if (copyLen >= sizeof(addrBuf))
-        copyLen = sizeof(addrBuf) - 1;
-    memcpy(addrBuf, cstr, copyLen);
-    addrBuf[copyLen] = '\0';
-
-    struct in6_addr v6;
-    if (inet_pton(AF_INET6, addrBuf, &v6) == 1) {
-        if (outIPv6)
-            *outIPv6 = v6;
-        return kTVBindHostKindIPv6;
-    }
-
-    return kTVBindHostKindInvalid;
-}
-
 NS_INLINE BOOL isRepeaterEnabled(void) {
     return gRepeaterMode > 0 && gRepeaterHost != NULL && gRepeaterHost[0] != '\0' && gRepeaterPort > 0;
 }
@@ -217,7 +170,7 @@ static NSBundle *tvResourceBundle(void) {
     static NSBundle *sBundle = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-#ifdef THEBOOTSTRAP
+#if THEBOOTSTRAP
         NSString *exe = tvExecutablePath();
         NSString *dir = [exe stringByDeletingLastPathComponent];
         NSBundle *mainBundle = [NSBundle bundleWithPath:dir];
@@ -299,7 +252,6 @@ static void printUsageAndExit(const char *prog) {
     fprintf(stderr, "Usage: %s [-p port] [-n name] [options]\n\n", prog);
 
     fprintf(stderr, "Basic:\n");
-    fprintf(stderr, "  -b host    Bind host address (IPv4/IPv6 literal, default to all)\n");
     fprintf(stderr, "  -p port    VNC TCP port (default: %d)\n", gPort);
     fprintf(stderr, "  -c port    Client management TCP port (0=off, default: 0)\n");
     fprintf(stderr, "  -n name    Desktop name (default: %s)\n", [gDesktopName UTF8String]);
@@ -454,21 +406,6 @@ static void parseDaemonOptions(void) {
         prefs = [[NSUserDefaults standardUserDefaults] persistentDomainForName:@"com.82flex.trollvnc"];
     }
 
-#if TARGET_IPHONE_SIMULATOR
-    if (!prefs) {
-        const char *sandboxPath = getenv("TROLLVNC_SANDBOX_PATH");
-        if (sandboxPath && sandboxPath[0] != '\0') {
-            NSString *sandbox = [NSString stringWithUTF8String:sandboxPath];
-            NSString *plistPath =
-                [sandbox stringByAppendingPathComponent:@"Library/Preferences/com.82flex.trollvnc.plist"];
-            prefs = [NSDictionary dictionaryWithContentsOfFile:plistPath];
-            if (prefs) {
-                TVLog(@"-daemon: loaded simulator preferences from %@", plistPath);
-            }
-        }
-    }
-#endif
-
     if (!prefs) {
         TVLog(@"-daemon: no preferences found for domain com.82flex.trollvnc");
         return;
@@ -480,17 +417,6 @@ static void parseDaemonOptions(void) {
         gDesktopName = desktopName;
     } else if (desktopName) {
         TVLog(@"-daemon: DesktopName is empty; using default '%@'", gDesktopName);
-    }
-
-    NSString *bindHost = [prefs objectForKey:@"BindHost"];
-    if ([bindHost isKindOfClass:[NSString class]]) {
-        if (bindHost.length > 0) {
-            gBindHost = bindHost;
-            TVLog(@"-daemon: BindHost=%@", gBindHost);
-        } else {
-            gBindHost = nil;
-            TVLog(@"-daemon: BindHost empty; cleared to default (any)");
-        }
     }
 
     // Numbers
@@ -652,11 +578,6 @@ static void parseDaemonOptions(void) {
     NSNumber *orientN = [prefs objectForKey:@"OrientationSync"];
     if ([orientN isKindOfClass:[NSNumber class]])
         gOrientationSyncEnabled = orientN.boolValue;
-    NSNumber *orientFixN = [prefs objectForKey:@"OrientationPadFix"];
-    if ([orientFixN isKindOfClass:[NSNumber class]]) {
-        int v = orientFixN.intValue;
-        gOrientationFixQuad = (v >= 0 && v <= 3) ? v : 0;
-    }
     NSNumber *naturalN = [prefs objectForKey:@"NaturalScroll"];
     if ([naturalN isKindOfClass:[NSNumber class]])
         gWheelNaturalDir = naturalN.boolValue;
@@ -765,6 +686,10 @@ static void parseDaemonOptions(void) {
         if (![httpDir hasPrefix:@"/"]) {
             TVLog(@"-daemon: HttpDir must be absolute: %@ (ignored)", httpDir);
         } else {
+            if (gHttpDirOverride) {
+                free(gHttpDirOverride);
+                gHttpDirOverride = NULL;
+            }
             gHttpDirOverride = strdup(httpDir.fileSystemRepresentation);
         }
     }
@@ -773,6 +698,10 @@ static void parseDaemonOptions(void) {
         if (![sslCert hasPrefix:@"/"]) {
             TVLog(@"-daemon: SslCertFile must be absolute: %@ (ignored)", sslCert);
         } else {
+            if (gSslCertPath) {
+                free(gSslCertPath);
+                gSslCertPath = NULL;
+            }
             gSslCertPath = strdup(sslCert.fileSystemRepresentation);
         }
     }
@@ -781,6 +710,10 @@ static void parseDaemonOptions(void) {
         if (![sslKey hasPrefix:@"/"]) {
             TVLog(@"-daemon: SslKeyFile must be absolute: %@ (ignored)", sslKey);
         } else {
+            if (gSslKeyPath) {
+                free(gSslKeyPath);
+                gSslKeyPath = NULL;
+            }
             gSslKeyPath = strdup(sslKey.fileSystemRepresentation);
         }
     }
@@ -848,6 +781,10 @@ static void parseDaemonOptions(void) {
         // Backward-compat: accept separate ReverseHost/ReversePort if present
         NSString *revHost = [prefs objectForKey:@"ReverseHost"];
         if ([revHost isKindOfClass:[NSString class]] && revHost.length > 0) {
+            if (gRepeaterHost) {
+                free(gRepeaterHost);
+                gRepeaterHost = NULL;
+            }
             gRepeaterHost = strdup(revHost.UTF8String);
         }
         NSNumber *revPortN = [prefs objectForKey:@"ReversePort"];
@@ -894,12 +831,11 @@ static void parseDaemonOptions(void) {
     // Single-line summary using NSMutableString; include reverse-connection fields and new options
     NSMutableString *cfg = [NSMutableString stringWithFormat:@"-daemon: cfg "];
     [cfg appendFormat:@"name='%@' ", gDesktopName];
-    [cfg appendFormat:@"bindHost='%@' ", gBindHost];
     [cfg appendFormat:@"port=%d http=%d ", gPort, gHttpPort];
 
     // Reverse connection summary
     const char *revModeStr = isRepeaterEnabled() ? (gRepeaterMode == 2 ? "repeater" : "viewer") : "off";
-    NSString *revHostStr = gRepeaterHost ? [NSString stringWithUTF8String:gRepeaterHost] : nil;
+    NSString *revHostStr = gRepeaterHost ? [NSString stringWithUTF8String:gRepeaterHost] : @"(null)";
     [cfg appendFormat:@"reverse=%s host=%@ port=%d id=%d ", revModeStr, revHostStr, gRepeaterPort, gRepeaterId];
 
     // Core feature flags
@@ -908,9 +844,9 @@ static void parseDaemonOptions(void) {
     [cfg appendFormat:@"scale=%.2f fps=%d:%d:%d defer=%.3f ", gScale, gFpsMin, gFpsPref, gFpsMax, gDeferWindowSec];
     [cfg appendFormat:@"inflight=%d tile=%d full%%=%d rects=%d ", gMaxInflightUpdates, gTileSize,
                       gFullscreenThresholdPercent, gMaxRectsLimit];
-    [cfg appendFormat:@"async=%@ cursor=%@ orient=%@ orientFix=%d keylog=%@ ", gAsyncSwapEnabled ? @"YES" : @"NO",
+    [cfg appendFormat:@"async=%@ cursor=%@ orient=%@ keylog=%@ ", gAsyncSwapEnabled ? @"YES" : @"NO",
                       gCursorEnabled ? @"YES" : @"NO", gOrientationSyncEnabled ? @"YES" : @"NO",
-                      gOrientationFixQuad, gKeyEventLogging ? @"YES" : @"NO"];
+                      gKeyEventLogging ? @"YES" : @"NO"];
 
     // Wheel / input tuning
     [cfg appendFormat:@"wheel=%.1f natural=%@ mod=%s ", gWheelStepPx, gWheelNaturalDir ? @"YES" : @"NO",
@@ -922,9 +858,9 @@ static void parseDaemonOptions(void) {
 
     // Auth and paths
     [cfg appendFormat:@"auth(full=%@,view=%@,8char) ", hasFullPwd ? @"on" : @"off", hasViewPwd ? @"on" : @"off"];
-    NSString *dirStr = gHttpDirOverride ? [NSString stringWithUTF8String:gHttpDirOverride] : nil;
-    NSString *certStr = gSslCertPath ? [NSString stringWithUTF8String:gSslCertPath] : nil;
-    NSString *keyStr = gSslKeyPath ? [NSString stringWithUTF8String:gSslKeyPath] : nil;
+    NSString *dirStr = gHttpDirOverride ? [NSString stringWithUTF8String:gHttpDirOverride] : @"(null)";
+    NSString *certStr = gSslCertPath ? [NSString stringWithUTF8String:gSslCertPath] : @"(null)";
+    NSString *keyStr = gSslKeyPath ? [NSString stringWithUTF8String:gSslKeyPath] : @"(null)";
     [cfg appendFormat:@"dir=%@ cert=%@ key=%@", dirStr, certStr, keyStr];
 
     TVLog(@"%@", cfg);
@@ -1117,19 +1053,10 @@ static void parseCLI(int argc, const char *argv[]) {
 #pragma clang diagnostic pop
 
     int opt;
-    const char *optstr = "p:b:n:vA:c:C:s:F:d:Q:t:P:R:aW:w:NM:KU:O:o:I:i:H:D:e:k:B:T:Vh";
+    const char *optstr = "p:n:vA:c:C:s:F:d:Q:t:P:R:aW:w:NM:KU:O:I:i:H:D:e:k:B:T:Vh";
     optind = 1;
     while ((opt = getopt(__argc2, __argv2.data(), optstr)) != -1) {
         switch (opt) {
-        case 'b': {
-            if (!optarg || !*optarg) {
-                TVPrintError("-b requires a non-empty host name or address");
-                exit(EXIT_FAILURE);
-            }
-            gBindHost = [NSString stringWithUTF8String:optarg];
-            TVLog(@"CLI: Bind host set to '%@'", gBindHost);
-            break;
-        }
         case 'p': {
             long port = strtol(optarg, NULL, 10);
             if (port <= 0 || port > 65535) {
@@ -1404,26 +1331,6 @@ static void parseCLI(int argc, const char *argv[]) {
             }
             break;
         }
-        case 'o': {
-            const char *val = optarg ? optarg : "0";
-            if (strcasecmp(val, "on") == 0 || strcmp(val, "1") == 0 || strcasecmp(val, "true") == 0) {
-                gOrientationFixQuad = 3; // legacy: "on" means 270° (original behavior)
-                TVLog(@"CLI: Orientation fix quad=3 (-o %s)", [@(val) UTF8String]);
-            } else if (strcasecmp(val, "off") == 0 || strcmp(val, "0") == 0 || strcasecmp(val, "false") == 0) {
-                gOrientationFixQuad = 0;
-                TVLog(@"CLI: Orientation fix quad=0 (-o %s)", [@(val) UTF8String]);
-            } else {
-                long v = strtol(val, NULL, 10);
-                if (v >= 0 && v <= 3) {
-                    gOrientationFixQuad = (int)v;
-                    TVLog(@"CLI: Orientation fix quad=%d (-o %s)", gOrientationFixQuad, [@(val) UTF8String]);
-                } else {
-                    TVPrintError("Invalid -o value: %s (expected 0..3 or on|off)", val);
-                    exit(EXIT_FAILURE);
-                }
-            }
-            break;
-        }
         case 'I': {
             const char *val = optarg ? optarg : "off";
             if (strcasecmp(val, "on") == 0 || strcmp(val, "1") == 0 || strcasecmp(val, "true") == 0) {
@@ -1468,7 +1375,15 @@ static void parseCLI(int argc, const char *argv[]) {
                 TVPrintError("Invalid httpDir path for -D: %s (must be absolute)", path);
                 exit(EXIT_FAILURE);
             }
+            if (gHttpDirOverride) {
+                free(gHttpDirOverride);
+                gHttpDirOverride = NULL;
+            }
             gHttpDirOverride = strdup(path);
+            if (!gHttpDirOverride) {
+                TVPrintError("Failed to duplicate httpDir path");
+                exit(EXIT_FAILURE);
+            }
             TVLog(@"CLI: HTTP dir override set to %s (-D)", path);
             break;
         }
@@ -1478,7 +1393,15 @@ static void parseCLI(int argc, const char *argv[]) {
                 TVPrintError("Invalid value for -e (sslcertfile)");
                 exit(EXIT_FAILURE);
             }
+            if (gSslCertPath) {
+                free(gSslCertPath);
+                gSslCertPath = NULL;
+            }
             gSslCertPath = strdup(path);
+            if (!gSslCertPath) {
+                TVPrintError("Failed to duplicate sslcertfile path");
+                exit(EXIT_FAILURE);
+            }
             TVLog(@"CLI: SSL cert file set (-e %s)", path);
             break;
         }
@@ -1488,7 +1411,15 @@ static void parseCLI(int argc, const char *argv[]) {
                 TVPrintError("Invalid value for -k (sslkeyfile)");
                 exit(EXIT_FAILURE);
             }
+            if (gSslKeyPath) {
+                free(gSslKeyPath);
+                gSslKeyPath = NULL;
+            }
             gSslKeyPath = strdup(path);
+            if (!gSslKeyPath) {
+                TVPrintError("Failed to duplicate sslkeyfile path");
+                exit(EXIT_FAILURE);
+            }
             TVLog(@"CLI: SSL key file set (-k %s)", path);
             break;
         }
@@ -2055,6 +1986,10 @@ NS_INLINE void maybeResizeFramebufferForRotation(int rotQ) {
     void *newFront = calloc(1, newFBSize);
     void *newBack = calloc(1, newFBSize);
     if (!newFront || !newBack) {
+        if (newFront)
+            free(newFront);
+        if (newBack)
+            free(newBack);
         TVPrintError("Failed to allocate required frame buffers");
         exit(EXIT_FAILURE);
     }
@@ -2115,12 +2050,12 @@ NS_INLINE int ensureRotateScratch(size_t w, size_t h) {
 
 NS_INLINE int ensureScaleTemp(size_t srcW, size_t srcH, size_t dstW, size_t dstH, vImage_Flags flags) {
     vImage_Buffer s = {.data = NULL,
-                       .height = (vImagePixelCount)srcH,
                        .width = (vImagePixelCount)srcW,
+                       .height = (vImagePixelCount)srcH,
                        .rowBytes = srcW * (size_t)gBytesPerPixel};
     vImage_Buffer d = {.data = NULL,
-                       .height = (vImagePixelCount)dstH,
                        .width = (vImagePixelCount)dstW,
+                       .height = (vImagePixelCount)dstH,
                        .rowBytes = dstW * (size_t)gBytesPerPixel};
     vImage_Error need = vImageScale_ARGB8888(&s, &d, NULL, flags | kvImageGetTempBufferSize);
     if (need < 0)
@@ -3032,8 +2967,14 @@ NS_INLINE CGPoint vncPointToDevicePoint(int vx, int vy) {
     int rotQ = (gOrientationSyncEnabled ? gRotationQuad.load(std::memory_order_relaxed) : 0) & 3;
 
 #if !TARGET_IPHONE_SIMULATOR
-    // Apply user-configured rotation offset (0..3 quadrants CW)
-    int effRotQ = (rotQ + gOrientationFixQuad) & 3;
+    // On iPad, align input coordinates with an extra +270° CW rotation
+    // (i.e., -90°) per corrected requirement.
+    static BOOL sIsPad = NO;
+    static dispatch_once_t sPadOnce;
+    dispatch_once(&sPadOnce, ^{
+        sIsPad = ([[UIDevice currentDevice] userInterfaceIdiom] == UIUserInterfaceIdiomPad);
+    });
+    int effRotQ = (rotQ + (sIsPad ? 3 : 0)) & 3;
 #else
     int effRotQ = rotQ;
 #endif
@@ -3653,21 +3594,6 @@ static void tvCtlAddSubscriber(int fd) {
     int yes = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
 #endif
-    // Enable TCP keepalive to detect disappeared clients
-    int kaOn = 1;
-    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &kaOn, sizeof(kaOn));
-#ifdef TCP_KEEPALIVE
-    int kaIdle = 10;
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &kaIdle, sizeof(kaIdle));
-#endif
-#ifdef TCP_KEEPINTVL
-    int kaIntvl = 3;
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &kaIntvl, sizeof(kaIntvl));
-#endif
-#ifdef TCP_KEEPCNT
-    int kaCnt = 3;
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &kaCnt, sizeof(kaCnt));
-#endif
     if (!gTvCtlSubscribers)
         gTvCtlSubscribers = [[NSMutableSet alloc] init];
     @synchronized(gTvCtlSubscribers) {
@@ -3696,20 +3622,10 @@ static void tvCtlBroadcastChanged(void) {
     @synchronized(gTvCtlSubscribers) {
         for (NSNumber *num in gTvCtlSubscribers) {
             int fd = [num intValue];
-            ssize_t n;
-        retry_send:
-            n = send(fd, msg, len, 0);
-            if (n == (ssize_t)len)
-                continue; // success
-            if (n < 0) {
-                if (errno == EINTR)
-                    goto retry_send;
-                if (errno == EAGAIN || errno == EWOULDBLOCK)
-                    continue; // buffer temporarily full — skip, not dead
-                // Truly dead (EPIPE, ECONNRESET, EBADF, etc.)
+            ssize_t n = send(fd, msg, len, 0);
+            if (n != (ssize_t)len) {
                 [dead addObject:num];
             }
-            // Partial write (0 <= n < len): best-effort for 8-byte msg, not fatal
         }
         if (dead.count) {
             for (NSNumber *num in dead) {
@@ -3794,7 +3710,7 @@ static NSData *tvCtlTSVForList(void) {
     return [out dataUsingEncoding:NSUTF8StringEncoding];
 }
 
-static BOOL tvDisconnectClientById(NSString *cid, BOOL addToBlocklist) {
+static BOOL tvDisconnectClientById(NSString *cid) {
     if (!cid || cid.length == 0 || !gScreen)
         return NO;
 
@@ -3803,42 +3719,19 @@ static BOOL tvDisconnectClientById(NSString *cid, BOOL addToBlocklist) {
     rfbClientIteratorPtr it = rfbGetClientIterator(gScreen);
     while ((cl = rfbClientIteratorNext(it))) {
         NSString *kid = tvGenerateClientId8(cl->sock);
-        if (![kid isEqualToString:cid]) {
-            continue;
+        if ([kid isEqualToString:cid]) {
+            found = YES;
+            rfbCloseClient(cl);
+            break;
         }
-
-        found = YES;
-
-        // Add to blocked hosts list if requested
-        if (addToBlocklist) {
-            do {
-                NSString *host = (cl && cl->host) ? [NSString stringWithUTF8String:cl->host] : @"";
-                if (!host.length) {
-                    break;
-                }
-
-                if (!gBlockedHosts) {
-                    gBlockedHosts = [[NSMutableSet alloc] init];
-                }
-
-                @synchronized(gBlockedHosts) {
-                    [gBlockedHosts addObject:host];
-                }
-
-                TVLog(@"Blocked host: %@", host);
-            } while (NO);
-        }
-
-        rfbCloseClient(cl);
-        break;
     }
 
     rfbReleaseClientIterator(it);
     return found;
 }
 
-static NSData *tvCtlTextForKick(NSString *cid, BOOL addToBlocklist) {
-    BOOL ok = tvDisconnectClientById(cid, addToBlocklist);
+static NSData *tvCtlTextForKick(NSString *cid) {
+    BOOL ok = tvDisconnectClientById(cid);
     const char *raw = ok ? "OK\n" : "NOT_FOUND\n";
     return [NSData dataWithBytes:raw length:strlen(raw)];
 }
@@ -3855,6 +3748,2190 @@ static BOOL tvDisconnectAllClients(void) {
 
     rfbReleaseClientIterator(it);
     return YES;
+}
+
+// ---------- HID Command Helpers ----------
+
+#pragma mark - OCR / Vision Helpers (Control Socket)
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+void CARenderServerRenderDisplay(kern_return_t, CFStringRef, IOSurfaceRef, int, int);
+#ifdef __cplusplus
+}
+#endif
+
+#ifdef TV_HAVE_OPENCV
+// Main screen scale factor (2.0 / 3.0 on modern devices); used to convert
+// native pixel coordinates to logical points for clients.
+static CGFloat tvCtlScreenScale(void) {
+    @try {
+        CGFloat s = [UIScreen mainScreen].scale;
+        if (s > 0) return s;
+    } @catch (__unused NSException *e) {
+        // UIScreen unavailable in this process context
+    }
+    return 1.0;
+}
+
+// Serialize a response dict to JSON + trailing newline (control socket framing)
+static NSData *tvCtlJSONResponse(NSDictionary *response) {
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
+    if (!jsonData) return nil;
+    NSMutableData *resp = [jsonData mutableCopy];
+    [resp appendBytes:"\n" length:1];
+    return resp;
+}
+#endif // TV_HAVE_OPENCV
+
+// Capture screen for OCR
+static CGImageRef tvCtlCaptureScreenImage(size_t *outWidth, size_t *outHeight) {
+    NSDictionary *renderProps = [ScreenCapturer sharedRenderProperties];
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)renderProps);
+    if (!surface) return NULL;
+    
+    CARenderServerRenderDisplay(0, CFSTR("LCD"), surface, 0, 0);
+    IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL);
+    
+    size_t surfaceWidth = IOSurfaceGetWidth(surface);
+    size_t surfaceHeight = IOSurfaceGetHeight(surface);
+    size_t bytesPerRow = IOSurfaceGetBytesPerRow(surface);
+    void *baseAddress = IOSurfaceGetBaseAddress(surface);
+    
+    if (!baseAddress || surfaceWidth == 0 || surfaceHeight == 0) {
+        IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+        CFRelease(surface);
+        return NULL;
+    }
+    
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+    CGContextRef context = CGBitmapContextCreate(
+        baseAddress, surfaceWidth, surfaceHeight, 8, bytesPerRow, colorSpace,
+        kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little
+    );
+    CGImageRef cgImage = CGBitmapContextCreateImage(context);
+    CGContextRelease(context);
+    CGColorSpaceRelease(colorSpace);
+    
+    IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+    CFRelease(surface);
+    
+    if (outWidth) *outWidth = surfaceWidth;
+    if (outHeight) *outHeight = surfaceHeight;
+    
+    return cgImage;
+}
+
+// Perform OCR on image
+static NSArray<NSDictionary *> *tvCtlPerformOCR(CGImageRef image, size_t imageWidth, size_t imageHeight, NSArray<NSString *> *languages) {
+    if (!image) return @[];
+    
+    NSMutableArray<NSDictionary *> *results = [NSMutableArray array];
+    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+    
+    VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] initWithCompletionHandler:^(VNRequest *request, NSError *error) {
+        if (error) {
+            dispatch_semaphore_signal(semaphore);
+            return;
+        }
+        
+        for (VNRecognizedTextObservation *observation in request.results) {
+            VNRecognizedText *topCandidate = [[observation topCandidates:1] firstObject];
+            if (!topCandidate) continue;
+            
+            NSString *text = topCandidate.string;
+            CGFloat confidence = topCandidate.confidence;
+            
+            CGRect boundingBox = observation.boundingBox;
+            CGFloat x = boundingBox.origin.x * imageWidth;
+            CGFloat y = (1.0 - boundingBox.origin.y - boundingBox.size.height) * imageHeight;
+            CGFloat width = boundingBox.size.width * imageWidth;
+            CGFloat height = boundingBox.size.height * imageHeight;
+            
+            CGFloat centerX = x + width / 2.0;
+            CGFloat centerY = y + height / 2.0;
+            
+            [results addObject:@{
+                @"text": text,
+                @"confidence": @(confidence),
+                @"bounds": @{
+                    @"x": @(x),
+                    @"y": @(y),
+                    @"width": @(width),
+                    @"height": @(height)
+                },
+                @"center": @{
+                    @"x": @(centerX),
+                    @"y": @(centerY)
+                }
+            }];
+        }
+        
+        dispatch_semaphore_signal(semaphore);
+    }];
+    
+    request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+    request.usesLanguageCorrection = YES;
+    
+    if (languages.count > 0) {
+        request.recognitionLanguages = languages;
+    }
+    
+    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+    NSError *error = nil;
+    [handler performRequests:@[request] error:&error];
+    
+    dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+    
+    return results;
+}
+
+// Find matching text in OCR results
+static NSArray<NSDictionary *> *tvCtlFindMatchingText(NSArray<NSDictionary *> *ocrResults, NSString *query, BOOL exact, BOOL caseSensitive) {
+    NSMutableArray<NSDictionary *> *matches = [NSMutableArray array];
+    NSString *searchQuery = caseSensitive ? query : [query lowercaseString];
+    
+    for (NSDictionary *result in ocrResults) {
+        NSString *text = result[@"text"];
+        NSString *searchText = caseSensitive ? text : [text lowercaseString];
+        
+        BOOL matched = NO;
+        if (exact) {
+            matched = [searchText isEqualToString:searchQuery];
+        } else {
+            matched = [searchText containsString:searchQuery];
+        }
+        
+        if (matched) {
+            [matches addObject:result];
+        }
+    }
+    
+    return matches;
+}
+
+// Handle OCR commands - returns JSON response
+static NSData *tvCtlHandleOCRCommand(NSString *cmd, NSArray<NSString *> *parts) {
+    // ocr [languages]
+    // Languages: comma-separated, e.g., "en,zh-Hans"
+    if ([cmd isEqualToString:@"ocr"]) {
+        NSMutableArray<NSString *> *languages = [NSMutableArray array];
+        if (parts.count >= 2) {
+            NSArray *langs = [parts[1] componentsSeparatedByString:@","];
+            for (NSString *lang in langs) {
+                NSString *trimmed = [lang stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                if (trimmed.length > 0) {
+                    [languages addObject:trimmed];
+                }
+            }
+        }
+        
+        size_t imageWidth = 0, imageHeight = 0;
+        CGImageRef image = tvCtlCaptureScreenImage(&imageWidth, &imageHeight);
+        
+        if (!image) {
+            NSDictionary *errResp = @{@"success": @NO, @"error": @"Failed to capture screen"};
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        NSArray<NSDictionary *> *results = tvCtlPerformOCR(image, imageWidth, imageHeight, languages);
+        CGImageRelease(image);
+        
+        NSDictionary *response = @{
+            @"success": @YES,
+            @"action": @"ocr",
+            @"width": @(imageWidth),
+            @"height": @(imageHeight),
+            @"count": @(results.count),
+            @"texts": results
+        };
+        
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
+        NSMutableData *resp = [jsonData mutableCopy];
+        [resp appendBytes:"\n" length:1];
+        return resp;
+    }
+    
+    // find-text <query> [exact] [caseSensitive] [languages]
+    if ([cmd isEqualToString:@"find-text"] && parts.count >= 2) {
+        NSString *query = parts[1];
+        BOOL exact = (parts.count >= 3) ? [parts[2] boolValue] : NO;
+        BOOL caseSensitive = (parts.count >= 4) ? [parts[3] boolValue] : NO;
+        NSMutableArray<NSString *> *languages = [NSMutableArray array];
+        if (parts.count >= 5) {
+            NSArray *langs = [parts[4] componentsSeparatedByString:@","];
+            for (NSString *lang in langs) {
+                NSString *trimmed = [lang stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                if (trimmed.length > 0) {
+                    [languages addObject:trimmed];
+                }
+            }
+        }
+        
+        size_t imageWidth = 0, imageHeight = 0;
+        CGImageRef image = tvCtlCaptureScreenImage(&imageWidth, &imageHeight);
+        
+        if (!image) {
+            NSDictionary *errResp = @{@"success": @NO, @"error": @"Failed to capture screen"};
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        NSArray<NSDictionary *> *ocrResults = tvCtlPerformOCR(image, imageWidth, imageHeight, languages);
+        CGImageRelease(image);
+        
+        NSArray<NSDictionary *> *matches = tvCtlFindMatchingText(ocrResults, query, exact, caseSensitive);
+        
+        NSDictionary *response = @{
+            @"success": @YES,
+            @"action": @"find-text",
+            @"query": query,
+            @"exact": @(exact),
+            @"caseSensitive": @(caseSensitive),
+            @"found": @(matches.count > 0),
+            @"count": @(matches.count),
+            @"matches": matches
+        };
+        
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
+        NSMutableData *resp = [jsonData mutableCopy];
+        [resp appendBytes:"\n" length:1];
+        return resp;
+    }
+    
+    // tap-text <query> [exact] [caseSensitive] [index] [languages]
+    if ([cmd isEqualToString:@"tap-text"] && parts.count >= 2) {
+        NSString *query = parts[1];
+        BOOL exact = (parts.count >= 3) ? [parts[2] boolValue] : NO;
+        BOOL caseSensitive = (parts.count >= 4) ? [parts[3] boolValue] : NO;
+        NSInteger tapIndex = (parts.count >= 5) ? [parts[4] integerValue] : 0;
+        NSMutableArray<NSString *> *languages = [NSMutableArray array];
+        if (parts.count >= 6) {
+            NSArray *langs = [parts[5] componentsSeparatedByString:@","];
+            for (NSString *lang in langs) {
+                NSString *trimmed = [lang stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                if (trimmed.length > 0) {
+                    [languages addObject:trimmed];
+                }
+            }
+        }
+        
+        size_t imageWidth = 0, imageHeight = 0;
+        CGImageRef image = tvCtlCaptureScreenImage(&imageWidth, &imageHeight);
+        
+        if (!image) {
+            NSDictionary *errResp = @{@"success": @NO, @"error": @"Failed to capture screen"};
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        NSArray<NSDictionary *> *ocrResults = tvCtlPerformOCR(image, imageWidth, imageHeight, languages);
+        CGImageRelease(image);
+        
+        NSArray<NSDictionary *> *matches = tvCtlFindMatchingText(ocrResults, query, exact, caseSensitive);
+        
+        if (matches.count == 0) {
+            NSDictionary *errResp = @{@"success": @NO, @"error": [NSString stringWithFormat:@"Text not found: %@", query]};
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        if (tapIndex < 0) tapIndex = 0;
+        if (tapIndex >= (NSInteger)matches.count) tapIndex = matches.count - 1;
+        
+        NSDictionary *match = matches[tapIndex];
+        NSDictionary *center = match[@"center"];
+        CGFloat x = [center[@"x"] doubleValue];
+        CGFloat y = [center[@"y"] doubleValue];
+        
+        // Perform tap
+        STHIDEventGenerator *gen = [STHIDEventGenerator sharedGenerator];
+        [gen tap:CGPointMake(x, y)];
+        
+        NSDictionary *response = @{
+            @"success": @YES,
+            @"action": @"tap-text",
+            @"query": query,
+            @"tapped": match[@"text"],
+            @"index": @(tapIndex),
+            @"totalMatches": @(matches.count),
+            @"x": @(x),
+            @"y": @(y),
+            @"confidence": match[@"confidence"]
+        };
+        
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
+        NSMutableData *resp = [jsonData mutableCopy];
+        [resp appendBytes:"\n" length:1];
+        return resp;
+    }
+    
+    // wait-text <query> [timeout_sec] [interval_sec] [exact] [caseSensitive] [languages]
+    if ([cmd isEqualToString:@"wait-text"] && parts.count >= 2) {
+        NSString *query = parts[1];
+        NSTimeInterval timeout = (parts.count >= 3) ? [parts[2] doubleValue] : 10.0;
+        NSTimeInterval interval = (parts.count >= 4) ? [parts[3] doubleValue] : 0.5;
+        BOOL exact = (parts.count >= 5) ? [parts[4] boolValue] : NO;
+        BOOL caseSensitive = (parts.count >= 6) ? [parts[5] boolValue] : NO;
+        NSMutableArray<NSString *> *languages = [NSMutableArray array];
+        if (parts.count >= 7) {
+            NSArray *langs = [parts[6] componentsSeparatedByString:@","];
+            for (NSString *lang in langs) {
+                NSString *trimmed = [lang stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                if (trimmed.length > 0) {
+                    [languages addObject:trimmed];
+                }
+            }
+        }
+        
+        if (timeout <= 0) timeout = 10.0;
+        if (interval <= 0) interval = 0.5;
+        if (timeout > 60) timeout = 60; // Max 60 seconds
+        
+        NSDate *startTime = [NSDate date];
+        NSInteger attempts = 0;
+        
+        while (YES) {
+            attempts++;
+            
+            size_t imageWidth = 0, imageHeight = 0;
+            CGImageRef image = tvCtlCaptureScreenImage(&imageWidth, &imageHeight);
+            
+            if (image) {
+                NSArray<NSDictionary *> *ocrResults = tvCtlPerformOCR(image, imageWidth, imageHeight, languages);
+                CGImageRelease(image);
+                
+                NSArray<NSDictionary *> *matches = tvCtlFindMatchingText(ocrResults, query, exact, caseSensitive);
+                
+                if (matches.count > 0) {
+                    NSDictionary *response = @{
+                        @"success": @YES,
+                        @"action": @"wait-text",
+                        @"query": query,
+                        @"found": @YES,
+                        @"attempts": @(attempts),
+                        @"elapsed": @([[NSDate date] timeIntervalSinceDate:startTime]),
+                        @"matches": matches
+                    };
+                    
+                    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
+                    NSMutableData *resp = [jsonData mutableCopy];
+                    [resp appendBytes:"\n" length:1];
+                    return resp;
+                }
+            }
+            
+            NSTimeInterval elapsed = [[NSDate date] timeIntervalSinceDate:startTime];
+            if (elapsed >= timeout) {
+                NSDictionary *response = @{
+                    @"success": @NO,
+                    @"action": @"wait-text",
+                    @"query": query,
+                    @"found": @NO,
+                    @"attempts": @(attempts),
+                    @"elapsed": @(elapsed),
+                    @"timeout": @YES,
+                    @"error": [NSString stringWithFormat:@"Timeout waiting for text: %@", query]
+                };
+                
+                NSData *jsonData = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
+                NSMutableData *resp = [jsonData mutableCopy];
+                [resp appendBytes:"\n" length:1];
+                return resp;
+            }
+            
+            usleep((useconds_t)(interval * 1000000));
+        }
+    }
+    
+    return nil; // Not an OCR command
+}
+
+// Handle capture command (returns JSON)
+static NSData *tvCtlHandleCaptureCommand(NSString *cmd, NSArray<NSString *> *parts) {
+    // capture [format] [quality] [base64] [path]
+    // format: png or jpg (default: jpg)
+    // quality: 0.1-1.0 for jpeg (default: 0.9)
+    // base64: 0 or 1 - if 1, return base64 in JSON (default: 1)
+    // path: file path to save (if provided, saves to file instead of returning base64)
+    
+    if (![cmd isEqualToString:@"capture"]) {
+        return nil; // Not a capture command
+    }
+    
+    NSString *format = (parts.count >= 2) ? [parts[1] lowercaseString] : @"jpg";
+    float quality = (parts.count >= 3) ? [parts[2] floatValue] : 0.9;
+    BOOL returnBase64 = (parts.count >= 4) ? [parts[3] boolValue] : YES;
+    NSString *outputPath = (parts.count >= 5) ? parts[4] : nil;
+    
+    // Validate format
+    BOOL isPNG = [format isEqualToString:@"png"];
+    if (!isPNG && ![format isEqualToString:@"jpg"] && ![format isEqualToString:@"jpeg"]) {
+        format = @"jpg";
+    }
+    
+    // Clamp quality
+    if (quality <= 0) quality = 0.1;
+    if (quality > 1.0) quality = 1.0;
+    
+    // Capture screen
+    size_t imageWidth = 0, imageHeight = 0;
+    CGImageRef image = tvCtlCaptureScreenImage(&imageWidth, &imageHeight);
+    
+    if (!image) {
+        NSDictionary *errResp = @{@"success": @NO, @"error": @"Failed to capture screen"};
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+        NSMutableData *resp = [jsonData mutableCopy];
+        [resp appendBytes:"\n" length:1];
+        return resp;
+    }
+    
+    // Encode to image data
+    NSMutableData *imageData = [NSMutableData data];
+    CFStringRef imageType = isPNG ? kUTTypePNG : kUTTypeJPEG;
+    
+    CGImageDestinationRef destination = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)imageData, imageType, 1, NULL
+    );
+    
+    if (destination) {
+        if (!isPNG && quality < 1.0) {
+            NSDictionary *options = @{
+                (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(quality)
+            };
+            CGImageDestinationAddImage(destination, image, (__bridge CFDictionaryRef)options);
+        } else {
+            CGImageDestinationAddImage(destination, image, NULL);
+        }
+        CGImageDestinationFinalize(destination);
+        CFRelease(destination);
+    }
+    CGImageRelease(image);
+    
+    if (imageData.length == 0) {
+        NSDictionary *errResp = @{@"success": @NO, @"error": @"Failed to encode image"};
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+        NSMutableData *resp = [jsonData mutableCopy];
+        [resp appendBytes:"\n" length:1];
+        return resp;
+    }
+    
+    // Save to file if path provided
+    if (outputPath && outputPath.length > 0) {
+        NSError *writeError = nil;
+        BOOL success = [imageData writeToFile:outputPath options:NSDataWritingAtomic error:&writeError];
+        
+        NSDictionary *response;
+        if (success) {
+            response = @{
+                @"success": @YES,
+                @"action": @"capture",
+                @"path": outputPath,
+                @"format": format,
+                @"quality": @(quality),
+                @"width": @(imageWidth),
+                @"height": @(imageHeight),
+                @"size": @(imageData.length)
+            };
+        } else {
+            response = @{
+                @"success": @NO,
+                @"error": [NSString stringWithFormat:@"Failed to write file: %@", writeError.localizedDescription]
+            };
+        }
+        
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
+        NSMutableData *resp = [jsonData mutableCopy];
+        [resp appendBytes:"\n" length:1];
+        return resp;
+    }
+    
+    // Return base64 or just metadata
+    NSMutableDictionary *response = [@{
+        @"success": @YES,
+        @"action": @"capture",
+        @"format": format,
+        @"quality": @(quality),
+        @"width": @(imageWidth),
+        @"height": @(imageHeight),
+        @"size": @(imageData.length)
+    } mutableCopy];
+    
+    if (returnBase64) {
+        NSString *base64 = [imageData base64EncodedStringWithOptions:0];
+        response[@"base64"] = base64;
+    }
+    
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
+    NSMutableData *resp = [jsonData mutableCopy];
+    [resp appendBytes:"\n" length:1];
+    return resp;
+}
+
+// Helper: Parse hex color string to RGB components
+static BOOL tvCtlParseHexColor(NSString *hexString, uint8_t *outR, uint8_t *outG, uint8_t *outB) {
+    if (!hexString || hexString.length == 0) return NO;
+    
+    NSString *hex = hexString;
+    if ([hex hasPrefix:@"#"]) {
+        hex = [hex substringFromIndex:1];
+    }
+    if ([hex hasPrefix:@"0x"] || [hex hasPrefix:@"0X"]) {
+        hex = [hex substringFromIndex:2];
+    }
+    
+    if (hex.length == 6) {
+        unsigned int r, g, b;
+        NSScanner *scanner = [NSScanner scannerWithString:hex];
+        unsigned int hexValue;
+        if ([scanner scanHexInt:&hexValue]) {
+            r = (hexValue >> 16) & 0xFF;
+            g = (hexValue >> 8) & 0xFF;
+            b = hexValue & 0xFF;
+            if (outR) *outR = (uint8_t)r;
+            if (outG) *outG = (uint8_t)g;
+            if (outB) *outB = (uint8_t)b;
+            return YES;
+        }
+    }
+    return NO;
+}
+
+// Helper: Get pixel color at specific coordinates from IOSurface
+static BOOL tvCtlGetPixelColorAt(size_t x, size_t y, uint8_t *outR, uint8_t *outG, uint8_t *outB, uint8_t *outA) {
+    NSDictionary *renderProps = [ScreenCapturer sharedRenderProperties];
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)renderProps);
+    if (!surface) return NO;
+    
+    CARenderServerRenderDisplay(0, CFSTR("LCD"), surface, 0, 0);
+    IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL);
+    
+    size_t width = IOSurfaceGetWidth(surface);
+    size_t height = IOSurfaceGetHeight(surface);
+    size_t bytesPerRow = IOSurfaceGetBytesPerRow(surface);
+    uint8_t *baseAddress = (uint8_t *)IOSurfaceGetBaseAddress(surface);
+    
+    if (!baseAddress || x >= width || y >= height) {
+        IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+        CFRelease(surface);
+        return NO;
+    }
+    
+    // BGRA format (kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little)
+    size_t offset = y * bytesPerRow + x * 4;
+    uint8_t b = baseAddress[offset + 0];
+    uint8_t g = baseAddress[offset + 1];
+    uint8_t r = baseAddress[offset + 2];
+    uint8_t a = baseAddress[offset + 3];
+    
+    if (outR) *outR = r;
+    if (outG) *outG = g;
+    if (outB) *outB = b;
+    if (outA) *outA = a;
+    
+    IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+    CFRelease(surface);
+    return YES;
+}
+
+// Handle pixel/color commands (returns JSON)
+static NSData *tvCtlHandlePixelCommand(NSString *cmd, NSArray<NSString *> *parts) {
+    
+    // color-at <x> <y> - Get color at specific pixel
+    if ([cmd isEqualToString:@"color-at"] && parts.count >= 3) {
+        size_t x = (size_t)[parts[1] integerValue];
+        size_t y = (size_t)[parts[2] integerValue];
+        
+        uint8_t r, g, b, a;
+        if (!tvCtlGetPixelColorAt(x, y, &r, &g, &b, &a)) {
+            NSDictionary *errResp = @{@"success": @NO, @"error": @"Failed to get pixel color"};
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        NSString *hexColor = [NSString stringWithFormat:@"#%02X%02X%02X", r, g, b];
+        NSDictionary *response = @{
+            @"success": @YES,
+            @"action": @"color-at",
+            @"x": @(x),
+            @"y": @(y),
+            @"color": hexColor,
+            @"r": @(r),
+            @"g": @(g),
+            @"b": @(b),
+            @"a": @(a)
+        };
+        
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
+        NSMutableData *resp = [jsonData mutableCopy];
+        [resp appendBytes:"\n" length:1];
+        return resp;
+    }
+    
+    // get-colors x1,y1 x2,y2 x3,y3 ... - Get colors at multiple points in one capture
+    if ([cmd isEqualToString:@"get-colors"] && parts.count >= 2) {
+        // Parse coordinates from parts (format: "x,y")
+        NSMutableArray<NSDictionary *> *positions = [NSMutableArray array];
+        for (NSUInteger i = 1; i < parts.count; i++) {
+            NSArray *coords = [parts[i] componentsSeparatedByString:@","];
+            if (coords.count >= 2) {
+                NSInteger x = [coords[0] integerValue];
+                NSInteger y = [coords[1] integerValue];
+                [positions addObject:@{@"x": @(x), @"y": @(y)}];
+            }
+        }
+        
+        if (positions.count == 0) {
+            NSDictionary *errResp = @{@"success": @NO, @"error": @"No valid coordinates provided. Format: get-colors x1,y1 x2,y2 ..."};
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        // Capture screen once
+        NSDictionary *renderProps = [ScreenCapturer sharedRenderProperties];
+        IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)renderProps);
+        if (!surface) {
+            NSDictionary *errResp = @{@"success": @NO, @"error": @"Failed to capture screen"};
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        CARenderServerRenderDisplay(0, CFSTR("LCD"), surface, 0, 0);
+        IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL);
+        
+        size_t width = IOSurfaceGetWidth(surface);
+        size_t height = IOSurfaceGetHeight(surface);
+        size_t bytesPerRow = IOSurfaceGetBytesPerRow(surface);
+        uint8_t *baseAddress = (uint8_t *)IOSurfaceGetBaseAddress(surface);
+        
+        NSMutableArray<NSDictionary *> *results = [NSMutableArray array];
+        
+        for (NSDictionary *pos in positions) {
+            NSInteger x = [pos[@"x"] integerValue];
+            NSInteger y = [pos[@"y"] integerValue];
+            
+            if (x >= 0 && x < (NSInteger)width && y >= 0 && y < (NSInteger)height) {
+                size_t offset = y * bytesPerRow + x * 4;
+                uint8_t b = baseAddress[offset + 0];
+                uint8_t g = baseAddress[offset + 1];
+                uint8_t r = baseAddress[offset + 2];
+                uint8_t a = baseAddress[offset + 3];
+                
+                NSString *hexColor = [NSString stringWithFormat:@"#%02X%02X%02X", r, g, b];
+                [results addObject:@{
+                    @"x": @(x),
+                    @"y": @(y),
+                    @"color": hexColor,
+                    @"r": @(r),
+                    @"g": @(g),
+                    @"b": @(b),
+                    @"a": @(a)
+                }];
+            } else {
+                [results addObject:@{
+                    @"x": @(x),
+                    @"y": @(y),
+                    @"error": @"Out of bounds"
+                }];
+            }
+        }
+        
+        IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+        CFRelease(surface);
+        
+        NSDictionary *response = @{
+            @"success": @YES,
+            @"action": @"get-colors",
+            @"count": @(results.count),
+            @"colors": results
+        };
+        
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
+        NSMutableData *resp = [jsonData mutableCopy];
+        [resp appendBytes:"\n" length:1];
+        return resp;
+    }
+    
+    // find-colors <anchorColor> <anchorTolerance> <offsetX1>,<offsetY1>,<color1>,<tolerance1> ... [regionX] [regionY] [regionW] [regionH] [maxResults]
+    // Multi-point pattern matching like AutoTouch
+    // Example: find-colors FF0000 10 20,0,FFFFFF,5 40,0,FFFFFF,5
+    if ([cmd isEqualToString:@"find-colors"] && parts.count >= 2) {
+        NSString *anchorColor = parts[1];
+        int anchorTolerance = (parts.count >= 3) ? [parts[2] intValue] : 10;
+        
+        uint8_t anchorR, anchorG, anchorB;
+        if (!tvCtlParseHexColor(anchorColor, &anchorR, &anchorG, &anchorB)) {
+            NSDictionary *errResp = @{@"success": @NO, @"error": @"Invalid anchor color format"};
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        // Parse pattern points (offsetX,offsetY,color,tolerance)
+        NSMutableArray<NSDictionary *> *pattern = [NSMutableArray array];
+        int regionX = 0, regionY = 0, regionW = 0, regionH = 0;
+        int maxResults = 10;
+        
+        for (NSUInteger i = 3; i < parts.count; i++) {
+            NSString *part = parts[i];
+            NSArray *components = [part componentsSeparatedByString:@","];
+            
+            if (components.count >= 3) {
+                // This is a pattern point: offsetX,offsetY,color[,tolerance]
+                NSInteger offsetX = [components[0] integerValue];
+                NSInteger offsetY = [components[1] integerValue];
+                NSString *colorHex = components[2];
+                int tolerance = (components.count >= 4) ? [components[3] intValue] : 10;
+                
+                uint8_t pR, pG, pB;
+                if (tvCtlParseHexColor(colorHex, &pR, &pG, &pB)) {
+                    [pattern addObject:@{
+                        @"offsetX": @(offsetX),
+                        @"offsetY": @(offsetY),
+                        @"r": @(pR),
+                        @"g": @(pG),
+                        @"b": @(pB),
+                        @"tolerance": @(tolerance)
+                    }];
+                }
+            } else {
+                // These are region/maxResults params at the end
+                // Format: regionX regionY regionW regionH maxResults
+                NSUInteger remaining = parts.count - i;
+                if (remaining >= 5) {
+                    regionX = [parts[i] intValue];
+                    regionY = [parts[i+1] intValue];
+                    regionW = [parts[i+2] intValue];
+                    regionH = [parts[i+3] intValue];
+                    maxResults = [parts[i+4] intValue];
+                    break;
+                } else if (remaining >= 4) {
+                    regionX = [parts[i] intValue];
+                    regionY = [parts[i+1] intValue];
+                    regionW = [parts[i+2] intValue];
+                    regionH = [parts[i+3] intValue];
+                    break;
+                } else if (remaining >= 1) {
+                    maxResults = [parts[i] intValue];
+                    break;
+                }
+            }
+        }
+        
+        // Capture screen
+        NSDictionary *renderProps = [ScreenCapturer sharedRenderProperties];
+        IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)renderProps);
+        if (!surface) {
+            NSDictionary *errResp = @{@"success": @NO, @"error": @"Failed to capture screen"};
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        CARenderServerRenderDisplay(0, CFSTR("LCD"), surface, 0, 0);
+        IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL);
+        
+        size_t width = IOSurfaceGetWidth(surface);
+        size_t height = IOSurfaceGetHeight(surface);
+        size_t bytesPerRow = IOSurfaceGetBytesPerRow(surface);
+        uint8_t *baseAddress = (uint8_t *)IOSurfaceGetBaseAddress(surface);
+        
+        // Set region bounds
+        size_t startX = (size_t)MAX(0, regionX);
+        size_t startY = (size_t)MAX(0, regionY);
+        size_t endX = (regionW > 0) ? MIN(startX + regionW, width) : width;
+        size_t endY = (regionH > 0) ? MIN(startY + regionH, height) : height;
+        
+        NSMutableArray<NSDictionary *> *matches = [NSMutableArray array];
+        
+        // Scan for anchor color
+        for (size_t y = startY; y < endY && (int)matches.count < maxResults; y++) {
+            for (size_t x = startX; x < endX && (int)matches.count < maxResults; x++) {
+                size_t offset = y * bytesPerRow + x * 4;
+                uint8_t b = baseAddress[offset + 0];
+                uint8_t g = baseAddress[offset + 1];
+                uint8_t r = baseAddress[offset + 2];
+                
+                // Check if anchor matches
+                if (abs((int)r - (int)anchorR) <= anchorTolerance &&
+                    abs((int)g - (int)anchorG) <= anchorTolerance &&
+                    abs((int)b - (int)anchorB) <= anchorTolerance) {
+                    
+                    // Found anchor, now verify all pattern points
+                    BOOL allMatch = YES;
+                    
+                    for (NSDictionary *point in pattern) {
+                        NSInteger offsetX = [point[@"offsetX"] integerValue];
+                        NSInteger offsetY = [point[@"offsetY"] integerValue];
+                        uint8_t pR = [point[@"r"] unsignedCharValue];
+                        uint8_t pG = [point[@"g"] unsignedCharValue];
+                        uint8_t pB = [point[@"b"] unsignedCharValue];
+                        int pTolerance = [point[@"tolerance"] intValue];
+                        
+                        NSInteger checkX = (NSInteger)x + offsetX;
+                        NSInteger checkY = (NSInteger)y + offsetY;
+                        
+                        // Check bounds
+                        if (checkX < 0 || checkX >= (NSInteger)width || checkY < 0 || checkY >= (NSInteger)height) {
+                            allMatch = NO;
+                            break;
+                        }
+                        
+                        // Get color at pattern point
+                        size_t checkOffset = checkY * bytesPerRow + checkX * 4;
+                        uint8_t checkB = baseAddress[checkOffset + 0];
+                        uint8_t checkG = baseAddress[checkOffset + 1];
+                        uint8_t checkR = baseAddress[checkOffset + 2];
+                        
+                        // Check color match
+                        if (abs((int)checkR - (int)pR) > pTolerance ||
+                            abs((int)checkG - (int)pG) > pTolerance ||
+                            abs((int)checkB - (int)pB) > pTolerance) {
+                            allMatch = NO;
+                            break;
+                        }
+                    }
+                    
+                    if (allMatch) {
+                        [matches addObject:@{@"x": @(x), @"y": @(y)}];
+                    }
+                }
+            }
+        }
+        
+        IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+        CFRelease(surface);
+        
+        NSDictionary *response = @{
+            @"success": @YES,
+            @"action": @"find-colors",
+            @"anchorColor": anchorColor,
+            @"patternPoints": @(pattern.count),
+            @"found": @(matches.count > 0),
+            @"count": @(matches.count),
+            @"points": matches
+        };
+        
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
+        NSMutableData *resp = [jsonData mutableCopy];
+        [resp appendBytes:"\n" length:1];
+        return resp;
+    }
+    
+    // find-color <hexColor> [tolerance] [regionX] [regionY] [regionW] [regionH] [maxResults]
+    if ([cmd isEqualToString:@"find-color"] && parts.count >= 2) {
+        NSString *hexColor = parts[1];
+        int tolerance = (parts.count >= 3) ? [parts[2] intValue] : 10;
+        int regionX = (parts.count >= 4) ? [parts[3] intValue] : 0;
+        int regionY = (parts.count >= 5) ? [parts[4] intValue] : 0;
+        int regionW = (parts.count >= 6) ? [parts[5] intValue] : 0;  // 0 = full width
+        int regionH = (parts.count >= 7) ? [parts[6] intValue] : 0;  // 0 = full height
+        int maxResults = (parts.count >= 8) ? [parts[7] intValue] : 100;
+        
+        uint8_t targetR, targetG, targetB;
+        if (!tvCtlParseHexColor(hexColor, &targetR, &targetG, &targetB)) {
+            NSDictionary *errResp = @{@"success": @NO, @"error": @"Invalid hex color format"};
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        // Capture screen
+        NSDictionary *renderProps = [ScreenCapturer sharedRenderProperties];
+        IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)renderProps);
+        if (!surface) {
+            NSDictionary *errResp = @{@"success": @NO, @"error": @"Failed to capture screen"};
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        CARenderServerRenderDisplay(0, CFSTR("LCD"), surface, 0, 0);
+        IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL);
+        
+        size_t width = IOSurfaceGetWidth(surface);
+        size_t height = IOSurfaceGetHeight(surface);
+        size_t bytesPerRow = IOSurfaceGetBytesPerRow(surface);
+        uint8_t *baseAddress = (uint8_t *)IOSurfaceGetBaseAddress(surface);
+        
+        // Set region bounds
+        size_t startX = (size_t)MAX(0, regionX);
+        size_t startY = (size_t)MAX(0, regionY);
+        size_t endX = (regionW > 0) ? MIN(startX + regionW, width) : width;
+        size_t endY = (regionH > 0) ? MIN(startY + regionH, height) : height;
+        
+        NSMutableArray *points = [NSMutableArray array];
+        
+        // Scan pixels - sample every 2nd pixel for performance
+        for (size_t y = startY; y < endY && points.count < (NSUInteger)maxResults; y += 1) {
+            for (size_t x = startX; x < endX && points.count < (NSUInteger)maxResults; x += 1) {
+                size_t offset = y * bytesPerRow + x * 4;
+                uint8_t b = baseAddress[offset + 0];
+                uint8_t g = baseAddress[offset + 1];
+                uint8_t r = baseAddress[offset + 2];
+                
+                // Check color match with tolerance
+                if (abs((int)r - (int)targetR) <= tolerance &&
+                    abs((int)g - (int)targetG) <= tolerance &&
+                    abs((int)b - (int)targetB) <= tolerance) {
+                    [points addObject:@{@"x": @(x), @"y": @(y)}];
+                }
+            }
+        }
+        
+        IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+        CFRelease(surface);
+        
+        NSDictionary *response = @{
+            @"success": @YES,
+            @"action": @"find-color",
+            @"color": hexColor,
+            @"tolerance": @(tolerance),
+            @"found": @(points.count > 0),
+            @"count": @(points.count),
+            @"points": points
+        };
+        
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
+        NSMutableData *resp = [jsonData mutableCopy];
+        [resp appendBytes:"\n" length:1];
+        return resp;
+    }
+    
+    // tap-color <hexColor> [tolerance] [index] [regionX] [regionY] [regionW] [regionH]
+    if ([cmd isEqualToString:@"tap-color"] && parts.count >= 2) {
+        NSString *hexColor = parts[1];
+        int tolerance = (parts.count >= 3) ? [parts[2] intValue] : 10;
+        NSInteger tapIndex = (parts.count >= 4) ? [parts[3] integerValue] : 0;
+        int regionX = (parts.count >= 5) ? [parts[4] intValue] : 0;
+        int regionY = (parts.count >= 6) ? [parts[5] intValue] : 0;
+        int regionW = (parts.count >= 7) ? [parts[6] intValue] : 0;
+        int regionH = (parts.count >= 8) ? [parts[7] intValue] : 0;
+        
+        uint8_t targetR, targetG, targetB;
+        if (!tvCtlParseHexColor(hexColor, &targetR, &targetG, &targetB)) {
+            NSDictionary *errResp = @{@"success": @NO, @"error": @"Invalid hex color format"};
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        // Capture and scan
+        NSDictionary *renderProps = [ScreenCapturer sharedRenderProperties];
+        IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)renderProps);
+        if (!surface) {
+            NSDictionary *errResp = @{@"success": @NO, @"error": @"Failed to capture screen"};
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        CARenderServerRenderDisplay(0, CFSTR("LCD"), surface, 0, 0);
+        IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL);
+        
+        size_t width = IOSurfaceGetWidth(surface);
+        size_t height = IOSurfaceGetHeight(surface);
+        size_t bytesPerRow = IOSurfaceGetBytesPerRow(surface);
+        uint8_t *baseAddress = (uint8_t *)IOSurfaceGetBaseAddress(surface);
+        
+        size_t startX = (size_t)MAX(0, regionX);
+        size_t startY = (size_t)MAX(0, regionY);
+        size_t endX = (regionW > 0) ? MIN(startX + regionW, width) : width;
+        size_t endY = (regionH > 0) ? MIN(startY + regionH, height) : height;
+        
+        NSMutableArray *matches = [NSMutableArray array];
+        NSInteger maxToFind = tapIndex + 1;  // Only need to find up to the index we want
+        
+        for (size_t y = startY; y < endY && (NSInteger)matches.count < maxToFind; y++) {
+            for (size_t x = startX; x < endX && (NSInteger)matches.count < maxToFind; x++) {
+                size_t offset = y * bytesPerRow + x * 4;
+                uint8_t b = baseAddress[offset + 0];
+                uint8_t g = baseAddress[offset + 1];
+                uint8_t r = baseAddress[offset + 2];
+                
+                if (abs((int)r - (int)targetR) <= tolerance &&
+                    abs((int)g - (int)targetG) <= tolerance &&
+                    abs((int)b - (int)targetB) <= tolerance) {
+                    [matches addObject:@{@"x": @(x), @"y": @(y)}];
+                }
+            }
+        }
+        
+        IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+        CFRelease(surface);
+        
+        if (matches.count == 0 || tapIndex >= (NSInteger)matches.count) {
+            NSDictionary *errResp = @{
+                @"success": @NO,
+                @"error": [NSString stringWithFormat:@"Color not found: %@", hexColor],
+                @"matchCount": @(matches.count)
+            };
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        NSDictionary *match = matches[tapIndex];
+        CGFloat tapX = [match[@"x"] floatValue];
+        CGFloat tapY = [match[@"y"] floatValue];
+        
+        // Perform tap
+        STHIDEventGenerator *gen = [STHIDEventGenerator sharedGenerator];
+        [gen tap:CGPointMake(tapX, tapY)];
+        
+        NSDictionary *response = @{
+            @"success": @YES,
+            @"action": @"tap-color",
+            @"color": hexColor,
+            @"tapped": @YES,
+            @"x": @(tapX),
+            @"y": @(tapY),
+            @"index": @(tapIndex),
+            @"matchCount": @(matches.count)
+        };
+        
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
+        NSMutableData *resp = [jsonData mutableCopy];
+        [resp appendBytes:"\n" length:1];
+        return resp;
+    }
+    
+    // wait-color <hexColor> [timeout_sec] [interval_sec] [tolerance] [regionX] [regionY] [regionW] [regionH]
+    if ([cmd isEqualToString:@"wait-color"] && parts.count >= 2) {
+        NSString *hexColor = parts[1];
+        NSTimeInterval timeout = (parts.count >= 3) ? [parts[2] doubleValue] : 10.0;
+        NSTimeInterval interval = (parts.count >= 4) ? [parts[3] doubleValue] : 0.5;
+        int tolerance = (parts.count >= 5) ? [parts[4] intValue] : 10;
+        int regionX = (parts.count >= 6) ? [parts[5] intValue] : 0;
+        int regionY = (parts.count >= 7) ? [parts[6] intValue] : 0;
+        int regionW = (parts.count >= 8) ? [parts[7] intValue] : 0;
+        int regionH = (parts.count >= 9) ? [parts[8] intValue] : 0;
+        
+        uint8_t targetR, targetG, targetB;
+        if (!tvCtlParseHexColor(hexColor, &targetR, &targetG, &targetB)) {
+            NSDictionary *errResp = @{@"success": @NO, @"error": @"Invalid hex color format"};
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        if (timeout <= 0) timeout = 10.0;
+        if (interval <= 0) interval = 0.5;
+        if (timeout > 60) timeout = 60;
+        
+        NSDate *startTime = [NSDate date];
+        NSInteger attempts = 0;
+        
+        while (YES) {
+            attempts++;
+            
+            NSDictionary *renderProps = [ScreenCapturer sharedRenderProperties];
+            IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)renderProps);
+            
+            if (surface) {
+                CARenderServerRenderDisplay(0, CFSTR("LCD"), surface, 0, 0);
+                IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL);
+                
+                size_t width = IOSurfaceGetWidth(surface);
+                size_t height = IOSurfaceGetHeight(surface);
+                size_t bytesPerRow = IOSurfaceGetBytesPerRow(surface);
+                uint8_t *baseAddress = (uint8_t *)IOSurfaceGetBaseAddress(surface);
+                
+                size_t startX = (size_t)MAX(0, regionX);
+                size_t startY = (size_t)MAX(0, regionY);
+                size_t endX = (regionW > 0) ? MIN(startX + regionW, width) : width;
+                size_t endY = (regionH > 0) ? MIN(startY + regionH, height) : height;
+                
+                BOOL found = NO;
+                size_t foundX = 0, foundY = 0;
+                
+                for (size_t y = startY; y < endY && !found; y++) {
+                    for (size_t x = startX; x < endX && !found; x++) {
+                        size_t offset = y * bytesPerRow + x * 4;
+                        uint8_t b = baseAddress[offset + 0];
+                        uint8_t g = baseAddress[offset + 1];
+                        uint8_t r = baseAddress[offset + 2];
+                        
+                        if (abs((int)r - (int)targetR) <= tolerance &&
+                            abs((int)g - (int)targetG) <= tolerance &&
+                            abs((int)b - (int)targetB) <= tolerance) {
+                            found = YES;
+                            foundX = x;
+                            foundY = y;
+                        }
+                    }
+                }
+                
+                IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+                CFRelease(surface);
+                
+                if (found) {
+                    NSDictionary *response = @{
+                        @"success": @YES,
+                        @"action": @"wait-color",
+                        @"color": hexColor,
+                        @"found": @YES,
+                        @"x": @(foundX),
+                        @"y": @(foundY),
+                        @"attempts": @(attempts),
+                        @"elapsed": @([[NSDate date] timeIntervalSinceDate:startTime])
+                    };
+                    
+                    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
+                    NSMutableData *resp = [jsonData mutableCopy];
+                    [resp appendBytes:"\n" length:1];
+                    return resp;
+                }
+            }
+            
+            NSTimeInterval elapsed = [[NSDate date] timeIntervalSinceDate:startTime];
+            if (elapsed >= timeout) {
+                NSDictionary *response = @{
+                    @"success": @NO,
+                    @"action": @"wait-color",
+                    @"color": hexColor,
+                    @"found": @NO,
+                    @"attempts": @(attempts),
+                    @"elapsed": @(elapsed),
+                    @"timeout": @YES,
+                    @"error": [NSString stringWithFormat:@"Timeout waiting for color: %@", hexColor]
+                };
+                
+                NSData *jsonData = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
+                NSMutableData *resp = [jsonData mutableCopy];
+                [resp appendBytes:"\n" length:1];
+                return resp;
+            }
+            
+            usleep((useconds_t)(interval * 1000000));
+        }
+    }
+    
+    return nil; // Not a pixel command
+}
+
+#pragma mark - Image Matching Helpers
+
+// Helper: Decode base64 string to CGImage
+static CGImageRef tvCtlCreateImageFromBase64(NSString *base64String) {
+    if (!base64String || base64String.length == 0) return NULL;
+    
+    NSData *imageData = [[NSData alloc] initWithBase64EncodedString:base64String options:NSDataBase64DecodingIgnoreUnknownCharacters];
+    if (!imageData) return NULL;
+    
+    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)imageData, NULL);
+    if (!source) return NULL;
+    
+    CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, NULL);
+    CFRelease(source);
+    
+    return image;
+}
+
+// Helper: Load image from file path
+static CGImageRef tvCtlCreateImageFromFile(NSString *filePath) {
+    if (!filePath || filePath.length == 0) return NULL;
+    
+    NSString *expandedPath = [filePath stringByExpandingTildeInPath];
+    NSURL *fileURL = nil;
+    if ([expandedPath hasPrefix:@"file://"]) {
+        fileURL = [NSURL URLWithString:expandedPath];
+    } else {
+        fileURL = [NSURL fileURLWithPath:expandedPath];
+    }
+    if (!fileURL) return NULL;
+    
+    CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)fileURL, NULL);
+    if (!source) return NULL;
+    
+    CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, NULL);
+    CFRelease(source);
+    return image;
+}
+
+// Helper: Accept either base64 image data or file path
+static CGImageRef tvCtlCreateImageFromInput(NSString *input) {
+    if (!input || input.length == 0) return NULL;
+    
+    // Path-like input: prefer loading file first, then fallback to base64
+    BOOL looksLikePath = [input hasPrefix:@"/"] || [input hasPrefix:@"~/"] || [input hasPrefix:@"file://"];
+    if (looksLikePath) {
+        CGImageRef fileImage = tvCtlCreateImageFromFile(input);
+        if (fileImage) return fileImage;
+        return tvCtlCreateImageFromBase64(input);
+    }
+    
+    // Default: try base64 first, then file path fallback
+    CGImageRef base64Image = tvCtlCreateImageFromBase64(input);
+    if (base64Image) return base64Image;
+    return tvCtlCreateImageFromFile(input);
+}
+
+// Helper: Get pixel data from CGImage
+static uint8_t *tvCtlGetPixelData(CGImageRef image, size_t *outWidth, size_t *outHeight, size_t *outBytesPerRow) {
+    size_t width = CGImageGetWidth(image);
+    size_t height = CGImageGetHeight(image);
+    size_t bytesPerRow = width * 4;
+    
+    uint8_t *pixelData = (uint8_t *)calloc(height * bytesPerRow, 1);
+    if (!pixelData) return NULL;
+    
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+    CGContextRef context = CGBitmapContextCreate(
+        pixelData, width, height, 8, bytesPerRow, colorSpace,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+    );
+    
+    if (context) {
+        CGContextDrawImage(context, CGRectMake(0, 0, width, height), image);
+        CGContextRelease(context);
+    }
+    CGColorSpaceRelease(colorSpace);
+    
+    if (outWidth) *outWidth = width;
+    if (outHeight) *outHeight = height;
+    if (outBytesPerRow) *outBytesPerRow = bytesPerRow;
+    
+    return pixelData;
+}
+
+// Template matching using normalized cross-correlation
+static NSArray<NSDictionary *> *tvCtlFindTemplateMatches(
+    uint8_t *screenPixels, size_t screenWidth, size_t screenHeight, size_t screenBytesPerRow,
+    uint8_t *templatePixels, size_t templateWidth, size_t templateHeight, size_t templateBytesPerRow,
+    CGFloat threshold, BOOL findAll
+) {
+    NSMutableArray<NSDictionary *> *matches = [NSMutableArray array];
+    
+    if (templateWidth > screenWidth || templateHeight > screenHeight) {
+        return matches;
+    }
+    
+    // Pre-calculate template grayscale values and statistics
+    size_t templatePixelCount = templateWidth * templateHeight;
+    double *templateGray = (double *)malloc(templatePixelCount * sizeof(double));
+    if (!templateGray) return matches;
+    
+    double templateMean = 0;
+    double templateSum = 0;
+    
+    for (size_t ty = 0; ty < templateHeight; ty++) {
+        for (size_t tx = 0; tx < templateWidth; tx++) {
+            size_t tIdx = ty * templateBytesPerRow + tx * 4;
+            double value = 0.299 * templatePixels[tIdx] + 0.587 * templatePixels[tIdx + 1] + 0.114 * templatePixels[tIdx + 2];
+            templateGray[ty * templateWidth + tx] = value;
+            templateSum += value;
+        }
+    }
+    templateMean = templateSum / templatePixelCount;
+    
+    // Calculate template std
+    double templateVariance = 0;
+    for (size_t i = 0; i < templatePixelCount; i++) {
+        double diff = templateGray[i] - templateMean;
+        templateVariance += diff * diff;
+    }
+    double templateStd = sqrt(templateVariance / templatePixelCount);
+    if (templateStd < 0.001) templateStd = 1.0;
+    
+    // Adaptive step size based on template size
+    size_t coarseStep = MAX(1, MIN(templateWidth, templateHeight) / 4);
+    size_t fineStep = 1;
+    
+    CGFloat bestScore = 0;
+    NSInteger bestX = -1, bestY = -1;
+    
+    // Function to calculate NCC score at a position
+    auto calculateNCC = [&](size_t sx, size_t sy) -> double {
+        double regionSum = 0;
+        
+        for (size_t ty = 0; ty < templateHeight; ty++) {
+            for (size_t tx = 0; tx < templateWidth; tx++) {
+                size_t sIdx = (sy + ty) * screenBytesPerRow + (sx + tx) * 4;
+                double value = 0.299 * screenPixels[sIdx] + 0.587 * screenPixels[sIdx + 1] + 0.114 * screenPixels[sIdx + 2];
+                regionSum += value;
+            }
+        }
+        double regionMean = regionSum / templatePixelCount;
+        
+        double ncc = 0;
+        double regionVariance = 0;
+        
+        for (size_t ty = 0; ty < templateHeight; ty++) {
+            for (size_t tx = 0; tx < templateWidth; tx++) {
+                size_t sIdx = (sy + ty) * screenBytesPerRow + (sx + tx) * 4;
+                double sValue = 0.299 * screenPixels[sIdx] + 0.587 * screenPixels[sIdx + 1] + 0.114 * screenPixels[sIdx + 2];
+                
+                double tValue = templateGray[ty * templateWidth + tx];
+                ncc += (tValue - templateMean) * (sValue - regionMean);
+                regionVariance += (sValue - regionMean) * (sValue - regionMean);
+            }
+        }
+        
+        double regionStd = sqrt(regionVariance / templatePixelCount);
+        if (regionStd < 0.001) regionStd = 1.0;
+        
+        return ncc / (templatePixelCount * templateStd * regionStd);
+    };
+    
+    // Coarse search first
+    NSMutableArray<NSValue *> *candidates = [NSMutableArray array];
+    CGFloat coarseThreshold = threshold * 0.7;
+    
+    for (size_t sy = 0; sy <= screenHeight - templateHeight; sy += coarseStep) {
+        for (size_t sx = 0; sx <= screenWidth - templateWidth; sx += coarseStep) {
+            double score = calculateNCC(sx, sy);
+            
+            if (score >= coarseThreshold) {
+                [candidates addObject:[NSValue valueWithCGPoint:CGPointMake(sx, sy)]];
+            }
+        }
+    }
+    
+    // Fine search around candidates
+    for (NSValue *candidateValue in candidates) {
+        CGPoint candidate = [candidateValue CGPointValue];
+        size_t startX = (candidate.x >= coarseStep) ? (size_t)(candidate.x - coarseStep) : 0;
+        size_t startY = (candidate.y >= coarseStep) ? (size_t)(candidate.y - coarseStep) : 0;
+        size_t endX = MIN((size_t)(candidate.x + coarseStep), screenWidth - templateWidth);
+        size_t endY = MIN((size_t)(candidate.y + coarseStep), screenHeight - templateHeight);
+        
+        for (size_t sy = startY; sy <= endY; sy += fineStep) {
+            for (size_t sx = startX; sx <= endX; sx += fineStep) {
+                double score = calculateNCC(sx, sy);
+                
+                if (score >= threshold) {
+                    if (findAll) {
+                        // Check overlap with existing matches
+                        BOOL overlaps = NO;
+                        for (NSDictionary *existing in matches) {
+                            NSDictionary *existingBounds = existing[@"bounds"];
+                            CGFloat ex = [existingBounds[@"x"] floatValue];
+                            CGFloat ey = [existingBounds[@"y"] floatValue];
+                            CGFloat ew = [existingBounds[@"width"] floatValue];
+                            CGFloat eh = [existingBounds[@"height"] floatValue];
+                            
+                            CGFloat overlapX = MAX(0, MIN(sx + templateWidth, ex + ew) - MAX((CGFloat)sx, ex));
+                            CGFloat overlapY = MAX(0, MIN(sy + templateHeight, ey + eh) - MAX((CGFloat)sy, ey));
+                            CGFloat overlapArea = overlapX * overlapY;
+                            CGFloat templateArea = templateWidth * templateHeight;
+                            
+                            if (overlapArea > templateArea * 0.5) {
+                                overlaps = YES;
+                                if (score > [existing[@"similarity"] doubleValue]) {
+                                    [matches removeObject:existing];
+                                    overlaps = NO;
+                                }
+                                break;
+                            }
+                        }
+                        
+                        if (!overlaps) {
+                            [matches addObject:@{
+                                @"similarity": @(score),
+                                @"bounds": @{
+                                    @"x": @(sx),
+                                    @"y": @(sy),
+                                    @"width": @(templateWidth),
+                                    @"height": @(templateHeight)
+                                },
+                                @"center": @{
+                                    @"x": @(sx + templateWidth / 2.0),
+                                    @"y": @(sy + templateHeight / 2.0)
+                                }
+                            }];
+                        }
+                    } else {
+                        if (score > bestScore) {
+                            bestScore = score;
+                            bestX = sx;
+                            bestY = sy;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    
+    free(templateGray);
+    
+    // If not finding all, return just the best match
+    if (!findAll && bestX >= 0 && bestY >= 0) {
+        [matches addObject:@{
+            @"similarity": @(bestScore),
+            @"bounds": @{
+                @"x": @(bestX),
+                @"y": @(bestY),
+                @"width": @(templateWidth),
+                @"height": @(templateHeight)
+            },
+            @"center": @{
+                @"x": @(bestX + templateWidth / 2.0),
+                @"y": @(bestY + templateHeight / 2.0)
+            }
+        }];
+    }
+    
+    // Sort by similarity (highest first)
+    return [matches sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [b[@"similarity"] compare:a[@"similarity"]];
+    }];
+}
+
+// Handle image matching commands (returns JSON)
+static NSData *tvCtlHandleImageCommand(NSString *cmd, NSArray<NSString *> *parts) {
+    
+    // find-image <templateInput> [threshold] [findAll]
+    if ([cmd isEqualToString:@"find-image"] && parts.count >= 2) {
+        NSString *templateInput = parts[1];
+        CGFloat threshold = (parts.count >= 3) ? [parts[2] floatValue] : 0.9;
+        BOOL findAll = (parts.count >= 4) ? [parts[3] boolValue] : NO;
+        
+        if (threshold <= 0) threshold = 0.9;
+        if (threshold > 1.0) threshold = 1.0;
+        
+        // Load template image
+        CGImageRef templateImage = tvCtlCreateImageFromInput(templateInput);
+        if (!templateImage) {
+            NSDictionary *errResp = @{
+                @"success": @NO,
+                @"error": @"Failed to load template image (supported: base64 or file path)"
+            };
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        // Get template pixel data
+        size_t templateWidth = 0, templateHeight = 0, templateBytesPerRow = 0;
+        uint8_t *templatePixels = tvCtlGetPixelData(templateImage, &templateWidth, &templateHeight, &templateBytesPerRow);
+        CGImageRelease(templateImage);
+        
+        if (!templatePixels) {
+            NSDictionary *errResp = @{@"success": @NO, @"error": @"Failed to get template pixel data"};
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        // Capture screen
+        size_t screenWidth = 0, screenHeight = 0;
+        CGImageRef screenImage = tvCtlCaptureScreenImage(&screenWidth, &screenHeight);
+        
+        if (!screenImage) {
+            free(templatePixels);
+            NSDictionary *errResp = @{@"success": @NO, @"error": @"Failed to capture screen"};
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        // Get screen pixel data
+        size_t screenBytesPerRow = 0;
+        uint8_t *screenPixels = tvCtlGetPixelData(screenImage, &screenWidth, &screenHeight, &screenBytesPerRow);
+        CGImageRelease(screenImage);
+        
+        if (!screenPixels) {
+            free(templatePixels);
+            NSDictionary *errResp = @{@"success": @NO, @"error": @"Failed to get screen pixel data"};
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        // Find matches
+        NSArray<NSDictionary *> *matches = tvCtlFindTemplateMatches(
+            screenPixels, screenWidth, screenHeight, screenBytesPerRow,
+            templatePixels, templateWidth, templateHeight, templateBytesPerRow,
+            threshold, findAll
+        );
+        
+        free(templatePixels);
+        free(screenPixels);
+        
+        NSDictionary *response = @{
+            @"success": @YES,
+            @"action": @"find-image",
+            @"found": @(matches.count > 0),
+            @"count": @(matches.count),
+            @"matches": matches,
+            @"template": @{
+                @"width": @(templateWidth),
+                @"height": @(templateHeight)
+            },
+            @"screen": @{
+                @"width": @(screenWidth),
+                @"height": @(screenHeight)
+            },
+            @"threshold": @(threshold)
+        };
+        
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
+        NSMutableData *resp = [jsonData mutableCopy];
+        [resp appendBytes:"\n" length:1];
+        return resp;
+    }
+    
+    // tap-image <templateInput> [threshold] [index] [offsetX] [offsetY]
+    if ([cmd isEqualToString:@"tap-image"] && parts.count >= 2) {
+        NSString *templateInput = parts[1];
+        CGFloat threshold = (parts.count >= 3) ? [parts[2] floatValue] : 0.9;
+        NSInteger index = (parts.count >= 4) ? [parts[3] integerValue] : 0;
+        CGFloat offsetX = (parts.count >= 5) ? [parts[4] floatValue] : 0;
+        CGFloat offsetY = (parts.count >= 6) ? [parts[5] floatValue] : 0;
+        
+        if (threshold <= 0) threshold = 0.9;
+        if (threshold > 1.0) threshold = 1.0;
+        
+        CGImageRef templateImage = tvCtlCreateImageFromInput(templateInput);
+        if (!templateImage) {
+            NSDictionary *errResp = @{
+                @"success": @NO,
+                @"error": @"Failed to load template image (supported: base64 or file path)"
+            };
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        size_t templateWidth = 0, templateHeight = 0, templateBytesPerRow = 0;
+        uint8_t *templatePixels = tvCtlGetPixelData(templateImage, &templateWidth, &templateHeight, &templateBytesPerRow);
+        CGImageRelease(templateImage);
+        
+        if (!templatePixels) {
+            NSDictionary *errResp = @{@"success": @NO, @"error": @"Failed to get template pixel data"};
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        size_t screenWidth = 0, screenHeight = 0;
+        CGImageRef screenImage = tvCtlCaptureScreenImage(&screenWidth, &screenHeight);
+        
+        if (!screenImage) {
+            free(templatePixels);
+            NSDictionary *errResp = @{@"success": @NO, @"error": @"Failed to capture screen"};
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        size_t screenBytesPerRow = 0;
+        uint8_t *screenPixels = tvCtlGetPixelData(screenImage, &screenWidth, &screenHeight, &screenBytesPerRow);
+        CGImageRelease(screenImage);
+        
+        if (!screenPixels) {
+            free(templatePixels);
+            NSDictionary *errResp = @{@"success": @NO, @"error": @"Failed to get screen pixel data"};
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        NSArray<NSDictionary *> *matches = tvCtlFindTemplateMatches(
+            screenPixels, screenWidth, screenHeight, screenBytesPerRow,
+            templatePixels, templateWidth, templateHeight, templateBytesPerRow,
+            threshold, YES
+        );
+        
+        free(templatePixels);
+        free(screenPixels);
+        
+        if (matches.count == 0) {
+            NSDictionary *errResp = @{@"success": @NO, @"error": @"Image not found on screen"};
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        NSInteger tapIndex = index;
+        if (tapIndex < 0) tapIndex = 0;
+        if (tapIndex >= (NSInteger)matches.count) tapIndex = matches.count - 1;
+        
+        NSDictionary *match = matches[tapIndex];
+        NSDictionary *center = match[@"center"];
+        CGFloat x = [center[@"x"] doubleValue] + offsetX;
+        CGFloat y = [center[@"y"] doubleValue] + offsetY;
+        
+        // Perform tap
+        STHIDEventGenerator *gen = [STHIDEventGenerator sharedGenerator];
+        [gen tap:CGPointMake(x, y)];
+        
+        NSDictionary *response = @{
+            @"success": @YES,
+            @"action": @"tap-image",
+            @"tapped": @YES,
+            @"x": @(x),
+            @"y": @(y),
+            @"index": @(tapIndex),
+            @"totalMatches": @(matches.count),
+            @"similarity": match[@"similarity"],
+            @"bounds": match[@"bounds"]
+        };
+        
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
+        NSMutableData *resp = [jsonData mutableCopy];
+        [resp appendBytes:"\n" length:1];
+        return resp;
+    }
+    
+    // wait-image <templateInput> [threshold] [timeout] [interval]
+    if ([cmd isEqualToString:@"wait-image"] && parts.count >= 2) {
+        NSString *templateInput = parts[1];
+        CGFloat threshold = (parts.count >= 3) ? [parts[2] floatValue] : 0.9;
+        NSTimeInterval timeout = (parts.count >= 4) ? [parts[3] doubleValue] : 30.0;
+        NSTimeInterval interval = (parts.count >= 5) ? [parts[4] doubleValue] : 0.5;
+        
+        if (threshold <= 0) threshold = 0.9;
+        if (threshold > 1.0) threshold = 1.0;
+        if (timeout <= 0) timeout = 30.0;
+        if (timeout > 120) timeout = 120.0;
+        if (interval <= 0) interval = 0.5;
+        
+        CGImageRef templateImage = tvCtlCreateImageFromInput(templateInput);
+        if (!templateImage) {
+            NSDictionary *errResp = @{
+                @"success": @NO,
+                @"error": @"Failed to load template image (supported: base64 or file path)"
+            };
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        size_t templateWidth = 0, templateHeight = 0, templateBytesPerRow = 0;
+        uint8_t *templatePixels = tvCtlGetPixelData(templateImage, &templateWidth, &templateHeight, &templateBytesPerRow);
+        CGImageRelease(templateImage);
+        
+        if (!templatePixels) {
+            NSDictionary *errResp = @{@"success": @NO, @"error": @"Failed to get template pixel data"};
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+            NSMutableData *resp = [jsonData mutableCopy];
+            [resp appendBytes:"\n" length:1];
+            return resp;
+        }
+        
+        NSDate *startTime = [NSDate date];
+        NSInteger attempts = 0;
+        
+        while (YES) {
+            attempts++;
+            
+            size_t screenWidth = 0, screenHeight = 0;
+            CGImageRef screenImage = tvCtlCaptureScreenImage(&screenWidth, &screenHeight);
+            
+            if (screenImage) {
+                size_t screenBytesPerRow = 0;
+                uint8_t *screenPixels = tvCtlGetPixelData(screenImage, &screenWidth, &screenHeight, &screenBytesPerRow);
+                CGImageRelease(screenImage);
+                
+                if (screenPixels) {
+                    NSArray<NSDictionary *> *matches = tvCtlFindTemplateMatches(
+                        screenPixels, screenWidth, screenHeight, screenBytesPerRow,
+                        templatePixels, templateWidth, templateHeight, templateBytesPerRow,
+                        threshold, NO
+                    );
+                    
+                    free(screenPixels);
+                    
+                    if (matches.count > 0) {
+                        free(templatePixels);
+                        NSDictionary *match = matches.firstObject;
+                        NSDictionary *center = match[@"center"];
+                        
+                        NSDictionary *response = @{
+                            @"success": @YES,
+                            @"action": @"wait-image",
+                            @"found": @YES,
+                            @"x": center[@"x"],
+                            @"y": center[@"y"],
+                            @"similarity": match[@"similarity"],
+                            @"attempts": @(attempts),
+                            @"elapsed": @([[NSDate date] timeIntervalSinceDate:startTime]),
+                            @"bounds": match[@"bounds"]
+                        };
+                        
+                        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
+                        NSMutableData *resp = [jsonData mutableCopy];
+                        [resp appendBytes:"\n" length:1];
+                        return resp;
+                    }
+                }
+            }
+            
+            NSTimeInterval elapsed = [[NSDate date] timeIntervalSinceDate:startTime];
+            if (elapsed >= timeout) {
+                free(templatePixels);
+                NSDictionary *response = @{
+                    @"success": @NO,
+                    @"action": @"wait-image",
+                    @"found": @NO,
+                    @"attempts": @(attempts),
+                    @"elapsed": @(elapsed),
+                    @"timeout": @YES,
+                    @"error": [NSString stringWithFormat:@"Timeout waiting for image after %.1fs", timeout]
+                };
+                
+                NSData *jsonData = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
+                NSMutableData *resp = [jsonData mutableCopy];
+                [resp appendBytes:"\n" length:1];
+                return resp;
+            }
+            
+            usleep((useconds_t)(interval * 1000000));
+        }
+    }
+
+#ifdef TV_HAVE_OPENCV
+    // ========== OpenCV matching (ported from shadowiosroothide ImageFinder) ==========
+
+    // find-image-cv <templateInput> [threshold] — single-scale grayscale TM_CCOEFF_NORMED
+    if ([cmd isEqualToString:@"find-image-cv"] && parts.count >= 2) {
+        NSString *templateInput = parts[1];
+        CGFloat threshold = (parts.count >= 3) ? [parts[2] floatValue] : 0.9;
+        if (threshold <= 0) threshold = 0.9;
+        if (threshold > 1.0) threshold = 1.0;
+
+        CGImageRef templateImage = tvCtlCreateImageFromInput(templateInput);
+        if (!templateImage) {
+            return tvCtlJSONResponse(@{
+                @"success": @NO,
+                @"action": @"find-image-cv",
+                @"error": @"Failed to load template image (supported: base64 or file path)"
+            });
+        }
+
+        size_t screenWidth = 0, screenHeight = 0;
+        CGImageRef screenImage = tvCtlCaptureScreenImage(&screenWidth, &screenHeight);
+        if (!screenImage) {
+            CGImageRelease(templateImage);
+            return tvCtlJSONResponse(@{@"success": @NO, @"action": @"find-image-cv", @"error": @"Failed to capture screen"});
+        }
+
+        CGFloat similarity = 0;
+        CGPoint match = [SFImageMatcher matchTemplateInSource:screenImage
+                                                 withTemplate:templateImage
+                                                   similarity:&similarity];
+        size_t tmplW = CGImageGetWidth(templateImage);
+        size_t tmplH = CGImageGetHeight(templateImage);
+        CGImageRelease(screenImage);
+        CGImageRelease(templateImage);
+
+        BOOL found = (match.x >= 0) && (similarity >= threshold);
+        CGFloat scale = tvCtlScreenScale();
+
+        NSDictionary *response = @{
+            @"success": @YES,
+            @"action": @"find-image-cv",
+            @"found": @(found),
+            // Pixel coordinates (native resolution)
+            @"x": @(match.x),
+            @"y": @(match.y),
+            @"width": @(tmplW),
+            @"height": @(tmplH),
+            @"center": @{
+                @"x": @(match.x + tmplW / 2.0),
+                @"y": @(match.y + tmplH / 2.0)
+            },
+            @"similarity": @(similarity),
+            @"threshold": @(threshold),
+            @"scale": @(scale),
+            // Logical points — ready for tap/click commands
+            @"logical": @{
+                @"x": @(match.x / scale),
+                @"y": @(match.y / scale),
+                @"width": @(tmplW / scale),
+                @"height": @(tmplH / scale),
+                @"center_x": @(match.x / scale + tmplW / (2.0 * scale)),
+                @"center_y": @(match.y / scale + tmplH / (2.0 * scale))
+            }
+        };
+        return tvCtlJSONResponse(response);
+    }
+
+    // find-image-multiscale <templateInput> [threshold] — Canny edge multi-scale (1.0 → 0.2)
+    if ([cmd isEqualToString:@"find-image-multiscale"] && parts.count >= 2) {
+        NSString *templateInput = parts[1];
+        CGFloat threshold = (parts.count >= 3) ? [parts[2] floatValue] : 0.8;
+        if (threshold <= 0) threshold = 0.8;
+        if (threshold > 1.0) threshold = 1.0;
+
+        CGImageRef templateImage = tvCtlCreateImageFromInput(templateInput);
+        if (!templateImage) {
+            return tvCtlJSONResponse(@{
+                @"success": @NO,
+                @"action": @"find-image-multiscale",
+                @"error": @"Failed to load template image (supported: base64 or file path)"
+            });
+        }
+
+        size_t screenWidth = 0, screenHeight = 0;
+        CGImageRef screenImage = tvCtlCaptureScreenImage(&screenWidth, &screenHeight);
+        if (!screenImage) {
+            CGImageRelease(templateImage);
+            return tvCtlJSONResponse(@{@"success": @NO, @"action": @"find-image-multiscale", @"error": @"Failed to capture screen"});
+        }
+
+        CGFloat similarity = 0;
+        CGRect matchRect = [SFImageMatcher multiscaleMatchTemplateInSource:screenImage
+                                                              withTemplate:templateImage
+                                                          targetSimilarity:threshold
+                                                                similarity:&similarity];
+        CGImageRelease(screenImage);
+        CGImageRelease(templateImage);
+
+        BOOL found = !CGRectIsNull(matchRect) && (similarity >= threshold);
+        CGFloat scale = tvCtlScreenScale();
+
+        NSMutableDictionary *response = [@{
+            @"success": @YES,
+            @"action": @"find-image-multiscale",
+            @"found": @(found),
+            @"similarity": @(similarity),
+            @"threshold": @(threshold),
+            @"scale": @(scale)
+        } mutableCopy];
+
+        if (found) {
+            [response addEntriesFromDictionary:@{
+                // Pixel coordinates (native resolution)
+                @"x": @(matchRect.origin.x),
+                @"y": @(matchRect.origin.y),
+                @"width": @(matchRect.size.width),
+                @"height": @(matchRect.size.height),
+                @"center": @{
+                    @"x": @(matchRect.origin.x + matchRect.size.width / 2.0),
+                    @"y": @(matchRect.origin.y + matchRect.size.height / 2.0)
+                },
+                // Logical points — ready for tap/click commands
+                @"logical": @{
+                    @"x": @(matchRect.origin.x / scale),
+                    @"y": @(matchRect.origin.y / scale),
+                    @"width": @(matchRect.size.width / scale),
+                    @"height": @(matchRect.size.height / scale),
+                    @"center_x": @(matchRect.origin.x / scale + matchRect.size.width / (2.0 * scale)),
+                    @"center_y": @(matchRect.origin.y / scale + matchRect.size.height / (2.0 * scale))
+                }
+            }];
+        }
+        return tvCtlJSONResponse(response);
+    }
+
+    // crop-template x y width height — crop a screen region (logical points input,
+    // native-pixel PNG output) so templates can be created on-device at 1:1 scale.
+    if ([cmd isEqualToString:@"crop-template"] && parts.count >= 6) {
+        int x = [parts[1] intValue];
+        int y = [parts[2] intValue];
+        int w = [parts[3] intValue];
+        int h = [parts[4] intValue];
+
+        if (w <= 0 || h <= 0) {
+            return tvCtlJSONResponse(@{@"success": @NO, @"action": @"crop-template", @"error": @"invalid_dimensions"});
+        }
+
+        size_t screenWidth = 0, screenHeight = 0;
+        CGImageRef screenImage = tvCtlCaptureScreenImage(&screenWidth, &screenHeight);
+        if (!screenImage) {
+            return tvCtlJSONResponse(@{@"success": @NO, @"action": @"crop-template", @"error": @"Failed to capture screen"});
+        }
+
+        CGFloat scale = tvCtlScreenScale();
+        CGRect cropRect = CGRectMake(x * scale, y * scale, w * scale, h * scale);
+
+        // Clamp to screen bounds (native pixels)
+        if (cropRect.origin.x < 0) {
+            cropRect.size.width += cropRect.origin.x;
+            cropRect.origin.x = 0;
+        }
+        if (cropRect.origin.y < 0) {
+            cropRect.size.height += cropRect.origin.y;
+            cropRect.origin.y = 0;
+        }
+        if (cropRect.origin.x + cropRect.size.width > screenWidth) {
+            cropRect.size.width = screenWidth - cropRect.origin.x;
+        }
+        if (cropRect.origin.y + cropRect.size.height > screenHeight) {
+            cropRect.size.height = screenHeight - cropRect.origin.y;
+        }
+
+        if (cropRect.size.width <= 0 || cropRect.size.height <= 0) {
+            CGImageRelease(screenImage);
+            return tvCtlJSONResponse(@{@"success": @NO, @"action": @"crop-template", @"error": @"crop_failed"});
+        }
+
+        CGImageRef cropped = CGImageCreateWithImageInRect(screenImage, cropRect);
+        CGImageRelease(screenImage);
+        if (!cropped) {
+            return tvCtlJSONResponse(@{@"success": @NO, @"action": @"crop-template", @"error": @"crop_failed"});
+        }
+
+        size_t pxW = CGImageGetWidth(cropped);
+        size_t pxH = CGImageGetHeight(cropped);
+
+        NSMutableData *pngData = [NSMutableData data];
+        CGImageDestinationRef dest = CGImageDestinationCreateWithData(
+            (__bridge CFMutableDataRef)pngData, kUTTypePNG, 1, NULL);
+        BOOL encoded = NO;
+        if (dest) {
+            CGImageDestinationAddImage(dest, cropped, NULL);
+            encoded = CGImageDestinationFinalize(dest);
+            CFRelease(dest);
+        }
+        CGImageRelease(cropped);
+
+        if (!encoded || pngData.length == 0) {
+            return tvCtlJSONResponse(@{@"success": @NO, @"action": @"crop-template", @"error": @"png_encoding_failed"});
+        }
+
+        NSDictionary *response = @{
+            @"success": @YES,
+            @"action": @"crop-template",
+            // Requested region (logical points)
+            @"x": @(x),
+            @"y": @(y),
+            @"width": @(w),
+            @"height": @(h),
+            // Actual cropped size in native pixels
+            @"pixelWidth": @(pxW),
+            @"pixelHeight": @(pxH),
+            @"scale": @(scale),
+            @"data": [pngData base64EncodedStringWithOptions:0],
+            @"size": @(pngData.length)
+        };
+        return tvCtlJSONResponse(response);
+    }
+#endif // TV_HAVE_OPENCV
+
+    return nil; // Not an image command
+}
+
+static NSData *tvCtlHandleHIDCommand(NSString *cmd, NSArray<NSString *> *parts) {
+    STHIDEventGenerator *gen = [STHIDEventGenerator sharedGenerator];
+    
+    // tap x y
+    if ([cmd isEqualToString:@"tap"] && parts.count >= 3) {
+        CGFloat x = [parts[1] floatValue];
+        CGFloat y = [parts[2] floatValue];
+        CGPoint pt = CGPointMake(x, y);
+        [gen tap:pt];
+        return [@"OK\n" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    
+    // doubletap x y
+    if ([cmd isEqualToString:@"doubletap"] && parts.count >= 3) {
+        CGFloat x = [parts[1] floatValue];
+        CGFloat y = [parts[2] floatValue];
+        CGPoint pt = CGPointMake(x, y);
+        [gen doubleTap:pt];
+        return [@"OK\n" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    
+    // longpress x y [duration]
+    if ([cmd isEqualToString:@"longpress"] && parts.count >= 3) {
+        CGFloat x = [parts[1] floatValue];
+        CGFloat y = [parts[2] floatValue];
+        CGFloat duration = (parts.count >= 4) ? [parts[3] floatValue] : 2.0;
+        CGPoint pt = CGPointMake(x, y);
+        // Use touch down, delay, lift up for custom duration
+        [gen touchDown:pt];
+        STAccurateSleep(duration);
+        [gen liftUp:pt];
+        return [@"OK\n" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    
+    // swipe x1 y1 x2 y2 [duration]
+    if ([cmd isEqualToString:@"swipe"] && parts.count >= 5) {
+        CGFloat x1 = [parts[1] floatValue];
+        CGFloat y1 = [parts[2] floatValue];
+        CGFloat x2 = [parts[3] floatValue];
+        CGFloat y2 = [parts[4] floatValue];
+        CGFloat duration = (parts.count >= 6) ? [parts[5] floatValue] : 0.3;
+        CGPoint start = CGPointMake(x1, y1);
+        CGPoint end = CGPointMake(x2, y2);
+        [gen dragLinearWithStartPoint:start endPoint:end duration:duration];
+        return [@"OK\n" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    
+    // drag x1 y1 x2 y2 [duration] (curved)
+    if ([cmd isEqualToString:@"drag"] && parts.count >= 5) {
+        CGFloat x1 = [parts[1] floatValue];
+        CGFloat y1 = [parts[2] floatValue];
+        CGFloat x2 = [parts[3] floatValue];
+        CGFloat y2 = [parts[4] floatValue];
+        CGFloat duration = (parts.count >= 6) ? [parts[5] floatValue] : 0.3;
+        CGPoint start = CGPointMake(x1, y1);
+        CGPoint end = CGPointMake(x2, y2);
+        [gen dragCurveWithStartPoint:start endPoint:end duration:duration];
+        return [@"OK\n" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    
+    // touchdown x y
+    if ([cmd isEqualToString:@"touchdown"] && parts.count >= 3) {
+        CGFloat x = [parts[1] floatValue];
+        CGFloat y = [parts[2] floatValue];
+        CGPoint pt = CGPointMake(x, y);
+        [gen touchDown:pt];
+        return [@"OK\n" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    
+    // touchup x y
+    if ([cmd isEqualToString:@"touchup"] && parts.count >= 3) {
+        CGFloat x = [parts[1] floatValue];
+        CGFloat y = [parts[2] floatValue];
+        CGPoint pt = CGPointMake(x, y);
+        [gen liftUp:pt];
+        return [@"OK\n" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    
+    // home
+    if ([cmd isEqualToString:@"home"]) {
+        [gen menuPress];
+        return [@"OK\n" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    
+    // doublehome
+    if ([cmd isEqualToString:@"doublehome"]) {
+        [gen menuDoublePress];
+        return [@"OK\n" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    
+    // lock
+    if ([cmd isEqualToString:@"lock"]) {
+        [gen powerPress];
+        return [@"OK\n" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    
+    // screenshot
+    if ([cmd isEqualToString:@"screenshot"]) {
+        [gen snapshotPress];
+        return [@"OK\n" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    
+    // volumeup
+    if ([cmd isEqualToString:@"volumeup"]) {
+        [gen volumeIncrementPress];
+        return [@"OK\n" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    
+    // volumedown
+    if ([cmd isEqualToString:@"volumedown"]) {
+        [gen volumeDecrementPress];
+        return [@"OK\n" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    
+    // mute
+    if ([cmd isEqualToString:@"mute"]) {
+        [gen mutePress];
+        return [@"OK\n" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    
+    // key <character>
+    if ([cmd isEqualToString:@"key"] && parts.count >= 2) {
+        NSString *char_ = parts[1];
+        [gen keyPress:char_];
+        return [@"OK\n" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    
+    // type <text>
+    if ([cmd isEqualToString:@"type"] && parts.count >= 2) {
+        // Join all parts after "type" to allow spaces in text
+        NSMutableString *text = [NSMutableString string];
+        for (NSUInteger i = 1; i < parts.count; i++) {
+            if (i > 1) [text appendString:@" "];
+            [text appendString:parts[i]];
+        }
+        for (NSUInteger i = 0; i < text.length; i++) {
+            NSString *char_ = [text substringWithRange:NSMakeRange(i, 1)];
+            [gen keyPress:char_];
+        }
+        return [@"OK\n" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    
+    // shake
+    if ([cmd isEqualToString:@"shake"]) {
+        [gen shakeIt];
+        return [@"OK\n" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    
+    // twofingertap x y
+    if ([cmd isEqualToString:@"twofingertap"] && parts.count >= 3) {
+        CGFloat x = [parts[1] floatValue];
+        CGFloat y = [parts[2] floatValue];
+        CGPoint pt = CGPointMake(x, y);
+        [gen twoFingerTap:pt];
+        return [@"OK\n" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    
+    // threefingertap x y
+    if ([cmd isEqualToString:@"threefingertap"] && parts.count >= 3) {
+        CGFloat x = [parts[1] floatValue];
+        CGFloat y = [parts[2] floatValue];
+        CGPoint pt = CGPointMake(x, y);
+        [gen threeFingerTap:pt];
+        return [@"OK\n" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    
+    // pinch x y w h scale [angle] [duration]
+    if ([cmd isEqualToString:@"pinch"] && parts.count >= 6) {
+        CGFloat x = [parts[1] floatValue];
+        CGFloat y = [parts[2] floatValue];
+        CGFloat w = [parts[3] floatValue];
+        CGFloat h = [parts[4] floatValue];
+        CGFloat scale = [parts[5] floatValue];
+        CGFloat angle = (parts.count >= 7) ? [parts[6] floatValue] : 0.0;
+        CGFloat duration = (parts.count >= 8) ? [parts[7] floatValue] : 0.5;
+        CGRect bounds = CGRectMake(x, y, w, h);
+        [gen pinchLinearInBounds:bounds scale:scale angle:angle duration:duration];
+        return [@"OK\n" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    
+    // spotlight
+    if ([cmd isEqualToString:@"spotlight"]) {
+        [gen toggleSpotlight];
+        return [@"OK\n" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    
+    // keyboard
+    if ([cmd isEqualToString:@"keyboard"]) {
+        [gen toggleOnScreenKeyboard];
+        return [@"OK\n" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    
+    return nil; // Not an HID command
 }
 
 void tvCtlHandleConnection(int cfd, struct sockaddr_in caddr) {
@@ -3889,13 +5966,21 @@ void tvCtlHandleConnection(int cfd, struct sockaddr_in caddr) {
     }
 
     // Parse command
-    NSString *cmd = [[NSString alloc] initWithBytes:buf length:off encoding:NSUTF8StringEncoding];
-    if (!cmd)
-        cmd = @"";
-    cmd = [cmd stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *cmdLine = [[NSString alloc] initWithBytes:buf length:off encoding:NSUTF8StringEncoding];
+    if (!cmdLine)
+        cmdLine = @"";
+    cmdLine = [cmdLine stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+
+    // Split into parts for HID commands
+    NSArray<NSString *> *parts = [cmdLine componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    parts = [parts filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSString *s, NSDictionary *bindings) {
+        return s.length > 0;
+    }]];
+    NSString *cmd = (parts.count > 0) ? [parts[0] lowercaseString] : @"";
 
     NSData *resp = nil;
     BOOL keepOpen = NO;
+    
     if (cmd.length == 0) {
         resp = [@"ERR Empty\n" dataUsingEncoding:NSUTF8StringEncoding];
     } else if ([cmd isEqualToString:@"count"]) {
@@ -3903,17 +5988,16 @@ void tvCtlHandleConnection(int cfd, struct sockaddr_in caddr) {
         resp = [s dataUsingEncoding:NSUTF8StringEncoding];
     } else if ([cmd isEqualToString:@"list"]) {
         resp = tvCtlTSVForList();
-    } else if ([cmd isEqualToString:@"subscribe on"]) {
+    } else if ([cmdLine isEqualToString:@"subscribe on"]) {
         tvCtlAddSubscriber(cfd);
         const char *ok = "OK\n";
         resp = [NSData dataWithBytes:ok length:strlen(ok)];
         keepOpen = YES; // keep connection open for pushes
-    } else if ([cmd isEqualToString:@"subscribe off"]) {
+    } else if ([cmdLine isEqualToString:@"subscribe off"]) {
         tvCtlRemoveSubscriber(cfd, NO);
         const char *ok = "OK\n";
         resp = [NSData dataWithBytes:ok length:strlen(ok)];
-    } else if ([cmd hasPrefix:@"disconnect "] || [cmd hasPrefix:@"kick "] || [cmd hasPrefix:@"block "]) {
-        NSArray *parts = [cmd componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    } else if ([cmd isEqualToString:@"disconnect"] || [cmd isEqualToString:@"kick"]) {
         NSString *cid = parts.count >= 2 ? parts[1] : @"";
         if ([cid isEqualToString:@"ALL"]) {
             tvDisconnectAllClients();
@@ -3921,11 +6005,106 @@ void tvCtlHandleConnection(int cfd, struct sockaddr_in caddr) {
         } else if (cid.length != 8) {
             resp = [@"ERR InvalidID\n" dataUsingEncoding:NSUTF8StringEncoding];
         } else {
-            BOOL shouldBlock = [cmd hasPrefix:@"block "];
-            resp = tvCtlTextForKick(cid, shouldBlock);
+            resp = tvCtlTextForKick(cid);
+        }
+    } else if ([cmd isEqualToString:@"help"]) {
+        // List available HID commands
+        resp = [@"Commands:\n"
+                "  count - Get connected client count\n"
+                "  list - List connected clients\n"
+                "  info - Get screen info (JSON)\n"
+                "  subscribe on|off - Subscribe to change notifications\n"
+                "  disconnect|kick <id|ALL> - Disconnect client(s)\n"
+                "HID Commands:\n"
+                "  tap <x> <y>\n"
+                "  doubletap <x> <y>\n"
+                "  longpress <x> <y> [duration]\n"
+                "  swipe <x1> <y1> <x2> <y2> [duration]\n"
+                "  drag <x1> <y1> <x2> <y2> [duration]\n"
+                "  touchdown <x> <y>\n"
+                "  touchup <x> <y>\n"
+                "  home\n"
+                "  doublehome\n"
+                "  lock\n"
+                "  screenshot\n"
+                "  volumeup\n"
+                "  volumedown\n"
+                "  mute\n"
+                "  key <character>\n"
+                "  type <text>\n"
+                "  shake\n"
+                "  twofingertap <x> <y>\n"
+                "  threefingertap <x> <y>\n"
+                "  pinch <x> <y> <w> <h> <scale> [angle] [duration]\n"
+                "  spotlight\n"
+                "  keyboard\n"
+                "Screen Capture (JSON output):\n"
+                "  capture [format] [quality] [base64] [path] - Capture screen image\n"
+                "    format: png or jpg (default: jpg)\n"
+                "    quality: 0.1-1.0 for jpeg (default: 0.9)\n"
+                "    base64: 0 or 1 - return base64 data (default: 1)\n"
+                "    path: optional file path to save instead of returning base64\n"
+                "Pixel/Color Commands (JSON output):\n"
+                "  color-at <x> <y> - Get color at specific pixel\n"
+                "  get-colors <x1,y1> <x2,y2> ... - Get colors at multiple points in one capture\n"
+                "  find-color <hex> [tol] [rX] [rY] [rW] [rH] [max] - Find pixels by color\n"
+                "  find-colors <anchorHex> <anchorTol> <offX,offY,hex,tol> ... - Multi-point pattern match\n"
+                "  tap-color <hex> [tol] [idx] [rX] [rY] [rW] [rH] - Tap pixel with color\n"
+                "  wait-color <hex> [timeout] [interval] [tol] [rX] [rY] [rW] [rH] - Wait for color\n"
+                "Image Matching Commands (JSON output):\n"
+                "  find-image <base64|filePath> [threshold] [findAll] - Find template image on screen\n"
+                "  tap-image <base64|filePath> [threshold] [index] [offsetX] [offsetY] - Find and tap image\n"
+                "  wait-image <base64|filePath> [threshold] [timeout] [interval] - Wait for image to appear\n"
+                "OCR/Vision Commands (JSON output):\n"
+                "  ocr [languages] - Recognize all text on screen\n"
+                "  find-text <query> [exact] [caseSensitive] [languages] - Search for text\n"
+                "  tap-text <query> [exact] [caseSensitive] [index] [languages] - Find and tap text\n"
+                "  wait-text <query> [timeout] [interval] [exact] [caseSensitive] [languages] - Wait for text\n"
+                dataUsingEncoding:NSUTF8StringEncoding];
+    } else if ([cmd isEqualToString:@"info"]) {
+        // Return screen info as JSON
+        NSDictionary *info = @{
+            @"screenWidth": @(gSrcWidth),
+            @"screenHeight": @(gSrcHeight),
+            @"width": @(gWidth),
+            @"height": @(gHeight),
+            @"port": @(gPort),
+            @"scale": @(gScale),
+            @"enabled": @(gEnabled),
+            @"viewOnly": @(gViewOnly),
+            @"clients": @(gClientCount)
+        };
+        NSError *jsonError = nil;
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:info options:0 error:&jsonError];
+        if (jsonData) {
+            NSMutableData *respData = [jsonData mutableCopy];
+            [respData appendBytes:"\n" length:1];
+            resp = respData;
+        } else {
+            resp = [@"ERR JSON serialization failed\n" dataUsingEncoding:NSUTF8StringEncoding];
         }
     } else {
-        resp = [@"ERR Unknown\n" dataUsingEncoding:NSUTF8StringEncoding];
+        // Try capture command first (returns JSON)
+        resp = tvCtlHandleCaptureCommand(cmd, parts);
+        if (!resp) {
+            // Try pixel/color command (returns JSON)
+            resp = tvCtlHandlePixelCommand(cmd, parts);
+        }
+        if (!resp) {
+            // Try image matching command (returns JSON)
+            resp = tvCtlHandleImageCommand(cmd, parts);
+        }
+        if (!resp) {
+            // Try OCR command (returns JSON)
+            resp = tvCtlHandleOCRCommand(cmd, parts);
+        }
+        if (!resp) {
+            // Then try HID command
+            resp = tvCtlHandleHIDCommand(cmd, parts);
+        }
+        if (!resp) {
+            resp = [@"ERR Unknown\n" dataUsingEncoding:NSUTF8StringEncoding];
+        }
     }
 
     if (resp)
@@ -3959,10 +6138,19 @@ static void tvPublishUserSingleNotifs(void) {
     };
 
     NSString *localizedContentTmpl;
-    localizedContentTmpl = (gClientCount == 1) ? LocalizedString(@"There is %d active VNC client.", @"Localizable",
-                                                                 tvLocalizationBundle(), @"trollvncserver")
-                                               : LocalizedString(@"There are %d active VNC clients.", @"Localizable",
-                                                                 tvLocalizationBundle(), @"trollvncserver");
+    NSBundle *locBundle = tvLocalizationBundle();
+    if (locBundle) {
+        localizedContentTmpl = (gClientCount == 1)
+                                   ? NSLocalizedStringFromTableInBundle(@"There is %d active VNC client.", @"Localizable",
+                                                                        locBundle, @"trollvncserver")
+                                   : NSLocalizedStringFromTableInBundle(@"There are %d active VNC clients.", @"Localizable",
+                                                                        locBundle, @"trollvncserver");
+    }
+    if (!localizedContentTmpl) {
+        localizedContentTmpl = (gClientCount == 1)
+                                   ? @"There is %d active VNC client."
+                                   : @"There are %d active VNC clients.";
+    }
 
     NSString *localizedContent = [NSString stringWithFormat:localizedContentTmpl, gClientCount];
     dispatch_async(dispatch_get_main_queue(), ^(void) {
@@ -3974,13 +6162,6 @@ static void tvPublishClientConnectedNotif(NSString *host) {
     if (!gUserClientNotifsEnabled || isRepeaterEnabled() || !host || host.length == 0)
         return;
 
-    // Check if host is a loopback address
-    if ([host isEqualToString:@"127.0.0.1"] || [host isEqualToString:@"::1"] || [host isEqualToString:@"localhost"] ||
-        [host hasPrefix:@"127."] || [host hasPrefix:@"::ffff:127."]) {
-        TVLog(@"Skipping notification for loopback connection from %@", host);
-        return;
-    }
-
     BulletinManager *mgr = [BulletinManager sharedManager];
 
     NSDictionary *userInfo = @{
@@ -3988,8 +6169,14 @@ static void tvPublishClientConnectedNotif(NSString *host) {
     };
 
     NSString *localizedContentTmpl;
-    localizedContentTmpl =
-        LocalizedString(@"A VNC client connected from %@.", @"Localizable", tvLocalizationBundle(), @"trollvncserver");
+    NSBundle *locBundle = tvLocalizationBundle();
+    if (locBundle) {
+        localizedContentTmpl = NSLocalizedStringFromTableInBundle(@"A VNC client connected from %@.", @"Localizable",
+                                                                  locBundle, @"trollvncserver");
+    }
+    if (!localizedContentTmpl) {
+        localizedContentTmpl = @"A VNC client connected from %@.";
+    }
 
     NSString *localizedContent = [NSString stringWithFormat:localizedContentTmpl, host];
     dispatch_async(dispatch_get_main_queue(), ^(void) {
@@ -4008,8 +6195,14 @@ static void tvPublishClientDisconnectedNotif(NSString *host) {
     };
 
     NSString *localizedContentTmpl;
-    localizedContentTmpl = LocalizedString(@"A VNC client disconnected from %@.", @"Localizable",
-                                           tvLocalizationBundle(), @"trollvncserver");
+    NSBundle *locBundle = tvLocalizationBundle();
+    if (locBundle) {
+        localizedContentTmpl = NSLocalizedStringFromTableInBundle(@"A VNC client disconnected from %@.", @"Localizable",
+                                                                  locBundle, @"trollvncserver");
+    }
+    if (!localizedContentTmpl) {
+        localizedContentTmpl = @"A VNC client disconnected from %@.";
+    }
 
     NSString *localizedContent = [NSString stringWithFormat:localizedContentTmpl, host];
     dispatch_async(dispatch_get_main_queue(), ^(void) {
@@ -4453,41 +6646,31 @@ static void setupGeometry(void) {
 }
 
 #if !TARGET_IPHONE_SIMULATOR
-// Rotate an orientation by N quadrants (each quadrant = 90° CW)
-NS_INLINE UIInterfaceOrientation rotateOrientation(UIInterfaceOrientation o, int quads) {
-    // Map orientation to quadrant index: Portrait=0, LandLeft=1, UpsideDown=2, LandRight=3
-    int q;
+NS_INLINE UIInterfaceOrientation makeInterfaceOrientationRotate90(UIInterfaceOrientation o) {
     switch (o) {
     case UIInterfaceOrientationPortrait:
-    default:
-        q = 0;
-        break;
-    case UIInterfaceOrientationLandscapeLeft:
-        q = 1;
-        break;
+        return UIInterfaceOrientationLandscapeLeft;
     case UIInterfaceOrientationPortraitUpsideDown:
-        q = 2;
-        break;
+        return UIInterfaceOrientationLandscapeRight;
+    case UIInterfaceOrientationLandscapeLeft:
+        return UIInterfaceOrientationPortraitUpsideDown;
     case UIInterfaceOrientationLandscapeRight:
-        q = 3;
-        break;
+    default:
+        return UIInterfaceOrientationPortrait;
     }
-    q = (q + quads) & 3;
-    static const UIInterfaceOrientation map[] = {
-        UIInterfaceOrientationPortrait,
-        UIInterfaceOrientationLandscapeLeft,
-        UIInterfaceOrientationPortraitUpsideDown,
-        UIInterfaceOrientationLandscapeRight,
-    };
-    return map[q];
 }
 #endif
 
 // Map UIInterfaceOrientation to rotation quadrant (clockwise degrees/90)
 NS_INLINE int rotationForOrientation(UIInterfaceOrientation o) {
 #if !TARGET_IPHONE_SIMULATOR
-    if (gOrientationFixQuad != 0) {
-        o = rotateOrientation(o, gOrientationFixQuad);
+    static BOOL sIsPad;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sIsPad = ([[UIDevice currentDevice] userInterfaceIdiom] == UIUserInterfaceIdiomPad);
+    });
+    if (sIsPad) {
+        o = makeInterfaceOrientationRotate90(o);
     }
 #endif
     switch (o) {
@@ -4568,29 +6751,6 @@ static void setupRfbScreen(int argc, const char *argv[]) {
     gScreen->port = gPort;
     gScreen->ipv6port = gPort;
 
-    // Server bind addresses
-    in_addr_t v4Addr = INADDR_ANY;
-    struct in6_addr v6Addr;
-    memset(&v6Addr, 0, sizeof(v6Addr));
-
-    TVBindHostKind hostKind = tvClassifyBindHost(gBindHost, &v4Addr, &v6Addr);
-    if (hostKind == kTVBindHostKindIPv4) {
-        gScreen->listenInterface = v4Addr;
-    } else if (hostKind == kTVBindHostKindIPv6) {
-        char ifaceBuf[INET6_ADDRSTRLEN];
-        const char *iface = inet_ntop(AF_INET6, &v6Addr, ifaceBuf, sizeof(ifaceBuf));
-        if (!iface) {
-            TVPrintError("Failed to normalize IPv6 bind host");
-            exit(EXIT_FAILURE);
-        }
-        gScreen->listen6Interface = strdup(iface);
-    } else if (hostKind == kTVBindHostKindInvalid && gBindHost) {
-        TVPrintError("Invalid host address: %s", [gBindHost UTF8String]);
-        exit(EXIT_FAILURE);
-    } else {
-        // Do nothing; default ANY
-    }
-
     // Event handlers
     gScreen->newClientHook = newClientHook;
     gScreen->displayHook = displayHook;
@@ -4605,19 +6765,6 @@ static void setupRfbEventHandlers(void) {
 }
 
 static rfbBool tvCheckPasswordByList(rfbClientPtr cl, const char *passwd, int len) {
-    // Check if client host is blocked
-    if (gBlockedHosts && cl && cl->host) {
-        NSString *host = [NSString stringWithUTF8String:cl->host];
-        BOOL isBlocked = NO;
-        @synchronized(gBlockedHosts) {
-            isBlocked = [gBlockedHosts containsObject:host];
-        }
-        if (isBlocked) {
-            TVLog(@"Rejected connection from blocked host: %@", host);
-            return FALSE; // Reject authentication
-        }
-    }
-
     rfbBool rc = rfbCheckPasswordByList(cl, passwd, len);
 
     TVClientState *st = tvGetClientState(cl);
@@ -4655,15 +6802,27 @@ static void setupRfbClassicAuthentication(void) {
         // Vector size = number of passwords + 1 for NULL terminator
         int vecCount = fullCount + viewCount + 1;
         gAuthPasswdVec = (char **)calloc((size_t)vecCount, sizeof(char *));
+        if (!gAuthPasswdVec) {
+            TVPrintError("Failed to allocate memory for password vector");
+            exit(EXIT_FAILURE);
+        }
 
         int idx = 0;
         if (fullCount) {
             gAuthPasswdStr = strdup(envPwd);
+            if (!gAuthPasswdStr) {
+                TVPrintError("Failed to allocate memory for full-access password");
+                exit(EXIT_FAILURE);
+            }
             gAuthPasswdVec[idx++] = gAuthPasswdStr;
         }
 
         if (viewCount) {
             gAuthViewOnlyPasswdStr = strdup(envViewPwd);
+            if (!gAuthViewOnlyPasswdStr) {
+                TVPrintError("Failed to allocate memory for view-only password");
+                exit(EXIT_FAILURE);
+            }
             gAuthPasswdVec[idx++] = gAuthViewOnlyPasswdStr;
         }
 
@@ -4736,9 +6895,13 @@ static void setupRfbHttpServer(void) {
 
     // SSL certificate and key (optional)
     if (gSslCertPath && *gSslCertPath) {
+        if (gScreen->sslcertfile)
+            free(gScreen->sslcertfile);
         gScreen->sslcertfile = strdup(gSslCertPath);
     }
     if (gSslKeyPath && *gSslKeyPath) {
+        if (gScreen->sslkeyfile)
+            free(gScreen->sslkeyfile);
         gScreen->sslkeyfile = strdup(gSslKeyPath);
     }
 }

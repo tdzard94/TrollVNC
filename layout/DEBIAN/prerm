@@ -2,16 +2,33 @@
 
 exec 3>&1 &>/dev/null
 
-if [ "$DPKG_MAINTSCRIPT_ARCH" == "iphoneos-arm64" ]; then
+# Detect jailbreak root based on DPKG_ROOT env or architecture
+if [ -n "$DPKG_ROOT" ]; then
+    # roothide sets DPKG_ROOT to the jbroot path
+    :
+elif [ "$DPKG_MAINTSCRIPT_ARCH" == "iphoneos-arm64" ]; then
+    # rootless (Dopamine, etc.)
     DPKG_ROOT="/var/jb"
 fi
+# For rootful, DPKG_ROOT stays empty
 
+# Unload TrollVNC Server
 SERV_AGENT="$DPKG_ROOT/Library/LaunchDaemons/com.82flex.trollvnc.plist"
-
 if [ -f "$SERV_AGENT" ]; then
     launchctl unload "$SERV_AGENT" || true
 else
     launchctl remove system/com.82flex.trollvnc || true
 fi
+
+# Unload TrollVNC CLI Daemon
+CLI_AGENT="$DPKG_ROOT/Library/LaunchDaemons/com.shadowtech.trollvnc.plist"
+if [ -f "$CLI_AGENT" ]; then
+    launchctl unload "$CLI_AGENT" || true
+else
+    launchctl remove system/com.shadowtech.trollvnc || true
+fi
+
+# Remove socket file
+rm -f /var/run/trollvnc.sock
 
 exit 0

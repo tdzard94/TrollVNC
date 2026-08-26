@@ -18,7 +18,6 @@ TrollVNC is a VNC server for iOS devices, allowing remote access and control of 
 - Optional server-side cursor overlay.
 - Classic VNC authentication with full-access and view-only passwords.
 - Built-in HTTP/WebSockets for browser access (HTTPS/WSS supported).
-- Enable secure WebSocket connections without pain.
 - Bonjour/mDNS auto-discovery on the local network.
 - [Reverse VNC](#reverse-vnc-reverse-connection)
 - [Pre-seeded configuration](#managed-configuration-preconfigured-deployment)
@@ -38,7 +37,6 @@ trollvncserver -p 5901 -n "My iPhone" [options]
 
 **Basic**:
 
-- `-b host`   Bind host address (IPv4/IPv6 literal, default to all interfaces)
 - `-p port`   TCP port for VNC (default: `5901`)
 - `-c port`   TCP port for client management (listening on localhost only; `0` disables, default: `0`)
 - `-n name`   Desktop name shown to clients (default: `TrollVNC`)
@@ -476,7 +474,6 @@ TrollVNC can be preconfigured via a bundled `Managed.plist` for supervised or fl
 
 - Strings:
   - `DesktopName`: Desktop name shown to clients
-  - `BindHost`: IPv4/IPv6 address literal to bind
   - `ModifierMap`: `std` | `altcmd`
   - `FrameRateSpec`: e.g., `"60"`, `"30-60"`, or `"30:60:120"`
   - `WheelTuning`: advanced wheel tuning string, e.g., `"amp=0.25,cap=1.0,max=256,clamp=3.0"`
@@ -505,10 +502,7 @@ TrollVNC can be preconfigured via a bundled `Managed.plist` for supervised or fl
   - `ReverseRepeaterID` (numeric ID for UltraVNC Repeater Mode II)
 
 - Booleans:
-  - `Enabled`, `ClipboardEnabled`, `ViewOnly`, `OrientationSync`, `OrientationPadFix`, `NaturalScroll`, `ServerCursor`, `AsyncSwap`, `KeyLogging`, `AutoAssistEnabled`, `BonjourEnabled`, `FileTransferEnabled`, `SingleNotifEnabled`, `ClientNotifsEnabled`
-
-- `LaunchAtLogin`: `true` | `false` | custom app ID (e.g., `com.zqbb.Dopamine-roothide`)
-  - Whether to start TrollVNC at login; if set to a custom app ID, it launches that app instead.
+  - `Enabled`, `ClipboardEnabled`, `ViewOnly`, `OrientationSync`, `NaturalScroll`, `ServerCursor`, `AsyncSwap`, `KeyLogging`, `AutoAssistEnabled`, `BonjourEnabled`, `FileTransferEnabled`, `SingleNotifEnabled`, `ClientNotifsEnabled`
 
 **Notes**:
 
@@ -631,7 +625,6 @@ In the workflow-managed build, the following keys are fixed to safe defaults:
 - `ClientNotifsEnabled=true`
 - `KeepAliveSec=15`
 - `OrientationSync=true`
-- `OrientationPadFix=false`
 - `NaturalScroll=false`
 - `AutoAssistEnabled=false`
 - `ServerCursor=false`

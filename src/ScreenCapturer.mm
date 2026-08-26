@@ -25,7 +25,6 @@
 #import <UIKit/UIScreen.h>
 #import <mach/mach.h>
 
-#import "Control.h"
 #import "IOKitSPI.h"
 #import "IOSurfaceSPI.h"
 #import "Logging.h"
@@ -56,6 +55,48 @@ void CARenderServerRenderDisplay(kern_return_t a, CFStringRef b, IOSurfaceRef su
     double mInstFpsAlpha;               // EMA smoothing factor for instantaneous FPS
 }
 
++ (NSDictionary *)sharedRenderProperties {
+    static NSDictionary *_props = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        int width, height;
+        CGSize screenSize = [[UIScreen mainScreen] _unjailedReferenceBoundsInPixels].size;
+
+#if !TARGET_IPHONE_SIMULATOR
+        BOOL isPad = ([[UIDevice currentDevice] userInterfaceIdiom] == UIUserInterfaceIdiomPad);
+        if (isPad) {
+            width = (int)round(screenSize.height);
+            height = (int)round(screenSize.width);
+        } else {
+#endif
+            width = (int)round(screenSize.width);
+            height = (int)round(screenSize.height);
+#if !TARGET_IPHONE_SIMULATOR
+        }
+#endif
+
+        unsigned pixelFormat = 0x42475241; // 'ARGB'
+        int bytesPerComponent = sizeof(uint8_t);
+        int bytesPerElement = bytesPerComponent * 4;
+        int bytesPerRow = (int)IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, bytesPerElement * width);
+
+        CGColorSpaceRef colorSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CFPropertyListRef colorSpacePropertyList = CGColorSpaceCopyPropertyList(colorSpace);
+        CGColorSpaceRelease(colorSpace);
+
+        _props = @{
+            (__bridge NSString *)kIOSurfaceBytesPerElement : @(bytesPerElement),
+            (__bridge NSString *)kIOSurfaceBytesPerRow : @(bytesPerRow),
+            (__bridge NSString *)kIOSurfaceWidth : @(width),
+            (__bridge NSString *)kIOSurfaceHeight : @(height),
+            (__bridge NSString *)kIOSurfacePixelFormat : @(pixelFormat),
+            (__bridge NSString *)kIOSurfaceAllocSize : @(bytesPerRow * height),
+            (__bridge NSString *)kIOSurfaceColorSpace : CFBridgingRelease(colorSpacePropertyList),
+        };
+    });
+    return _props;
+}
+
 + (instancetype)sharedCapturer {
     static ScreenCapturer *_inst = nil;
     static dispatch_once_t onceToken;
@@ -79,8 +120,8 @@ void CARenderServerRenderDisplay(kern_return_t a, CFStringRef b, IOSurfaceRef su
     CGSize screenSize = [[UIScreen mainScreen] _unjailedReferenceBoundsInPixels].size;
 
 #if !TARGET_IPHONE_SIMULATOR
-    if (gOrientationFixQuad % 2 != 0) {
-        // Odd quadrant (90° or 270°) — swap width and height
+    BOOL isPad = ([[UIDevice currentDevice] userInterfaceIdiom] == UIUserInterfaceIdiomPad);
+    if (isPad) {
         width = (int)round(screenSize.height);
         height = (int)round(screenSize.width);
     } else {
@@ -273,23 +314,17 @@ static CFIndex sDirtyFrameCount = 0;
         mDisplayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
 
 #if __IPHONE_OS_VERSION_MAX_ALLOWED >= 150000
-        if (@available(iOS 15, *)) {
-            if ([mDisplayLink respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
-                CAFrameRateRange range;
-                range.minimum = (mMinFps > 0) ? mMinFps : 0.0;
-                range.maximum = (mMaxFps > 0) ? mMaxFps : 0.0;
-                range.preferred = (mPreferredFps > 0) ? mPreferredFps : 0.0;
-                mDisplayLink.preferredFrameRateRange = range;
-            } else {
-                NSInteger setFps = (mMaxFps > 0) ? mMaxFps : mPreferredFps;
-                if ([mDisplayLink respondsToSelector:@selector(setPreferredFramesPerSecond:)])
-                    mDisplayLink.preferredFramesPerSecond = (int)setFps; // 0 uses native/system default
-            }
+        if (@available(iOS 15.0, *)) {
+            CAFrameRateRange range;
+            range.minimum = (mMinFps > 0) ? mMinFps : 0.0;
+            range.maximum = (mMaxFps > 0) ? mMaxFps : 0.0;
+            range.preferred = (mPreferredFps > 0) ? mPreferredFps : 0.0;
+            mDisplayLink.preferredFrameRateRange = range;
         } else {
 #endif
             // iOS 14 fallback: use preferredFramesPerSecond; choose max in the provided range
             NSInteger setFps = (mMaxFps > 0) ? mMaxFps : mPreferredFps;
-            if ([mDisplayLink respondsToSelector:@selector(setPreferredFramesPerSecond:)])
+            if ([mDisplayLink respondsToSelector:@selector(preferredFramesPerSecond)])
                 mDisplayLink.preferredFramesPerSecond = (int)setFps; // 0 uses native/system default
 #if __IPHONE_OS_VERSION_MAX_ALLOWED >= 150000
         }
@@ -340,24 +375,17 @@ static CFIndex sDirtyFrameCount = 0;
     if (mDisplayLink) {
         void (^applyBlock)(void) = ^{
 #if __IPHONE_OS_VERSION_MAX_ALLOWED >= 150000
-            if (@available(iOS 15, *)) {
-                if ([mDisplayLink respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
-                    CAFrameRateRange range;
-                    range.minimum = (mMinFps > 0) ? mMinFps : 0.0;
-                    range.maximum = (mMaxFps > 0) ? mMaxFps : 0.0;
-                    range.preferred = (mPreferredFps > 0) ? mPreferredFps : 0.0;
-                    mDisplayLink.preferredFrameRateRange = range;
-                } else {
-                    NSInteger setFps = (mMaxFps > 0) ? mMaxFps : mPreferredFps;
-                    if ([mDisplayLink respondsToSelector:@selector(setPreferredFramesPerSecond:)])
-                        mDisplayLink.preferredFramesPerSecond = (int)setFps; // 0 means system default
-                }
+            if (@available(iOS 15.0, *)) {
+                CAFrameRateRange range;
+                range.minimum = (mMinFps > 0) ? mMinFps : 0.0;
+                range.maximum = (mMaxFps > 0) ? mMaxFps : 0.0;
+                range.preferred = (mPreferredFps > 0) ? mPreferredFps : 0.0;
+                mDisplayLink.preferredFrameRateRange = range;
             } else {
 #endif
                 // iOS 14 path: only preferredFramesPerSecond is available, use max/preferred
                 NSInteger setFps = (mMaxFps > 0) ? mMaxFps : mPreferredFps;
-                if ([mDisplayLink respondsToSelector:@selector(setPreferredFramesPerSecond:)])
-                    mDisplayLink.preferredFramesPerSecond = (int)setFps; // 0 means system default
+                mDisplayLink.preferredFramesPerSecond = (int)setFps; // 0 means system default
 #if __IPHONE_OS_VERSION_MAX_ALLOWED >= 150000
             }
 #endif

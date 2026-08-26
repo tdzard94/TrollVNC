@@ -2,10 +2,18 @@
 
 set -e
 
+# Handle path prefixes for different jailbreak schemes
+PLIST_PATH="$THEOS_STAGING_DIR/Library/LaunchDaemons/com.82flex.trollvnc.plist"
+
 if [ "$THEOS_PACKAGE_SCHEME" = "rootless" ]; then
-    /usr/libexec/PlistBuddy -c 'Set :ProgramArguments:0 /var/jb/usr/bin/trollvncserver' "$THEOS_STAGING_DIR/Library/LaunchDaemons/com.82flex.trollvnc.plist"
-    /usr/libexec/PlistBuddy -c 'Set :StandardOutPath /var/jb/tmp/trollvnc-stdout.log' "$THEOS_STAGING_DIR/Library/LaunchDaemons/com.82flex.trollvnc.plist"
-    /usr/libexec/PlistBuddy -c 'Set :StandardErrorPath /var/jb/tmp/trollvnc-stderr.log' "$THEOS_STAGING_DIR/Library/LaunchDaemons/com.82flex.trollvnc.plist"
+    /usr/libexec/PlistBuddy -c 'Set :ProgramArguments:0 /var/jb/usr/bin/trollvncserver' "$PLIST_PATH"
+elif [ "$THEOS_PACKAGE_SCHEME" = "roothide" ]; then
+    # For roothide, use @JBROOT@ placeholder which gets resolved at runtime
+    # OR we can use jbroot() path resolution in postinst
+    # Since roothide translates paths automatically for most things BUT LaunchDaemon plists
+    # are read by launchd which doesn't understand roothide paths, we need dynamic resolution
+    # The postinst script will handle loading with the correct DPKG_ROOT prefix
+    echo "roothide scheme - paths will be resolved at install time via postinst"
 fi
 
 if [ -z "$THEBOOTSTRAP" ]; then

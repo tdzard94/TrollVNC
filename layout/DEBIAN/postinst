@@ -1,23 +1,60 @@
 #!/usr/bin/env bash
 
-exec 3>&1 &>/dev/null
-
-if [ "$DPKG_MAINTSCRIPT_ARCH" == "iphoneos-arm64" ]; then
+# Detect jailbreak root based on DPKG_ROOT env or architecture
+if [ -n "$DPKG_ROOT" ]; then
+    # roothide sets DPKG_ROOT to the jbroot path
+    :
+elif [ "$DPKG_MAINTSCRIPT_ARCH" == "iphoneos-arm64" ]; then
+    # rootless (Dopamine, etc.)
     DPKG_ROOT="/var/jb"
 fi
+# For rootful, DPKG_ROOT stays empty
 
+# ==================== TrollVNC Server (VNC) ====================
 SERV_AGENT="$DPKG_ROOT/Library/LaunchDaemons/com.82flex.trollvnc.plist"
+BIN_PATH="$DPKG_ROOT/usr/bin/trollvncserver"
 
-if [ -f "$SERV_AGENT" ]; then
-    launchctl unload "$SERV_AGENT" || true
-else
-    launchctl remove system/com.82flex.trollvnc || true
+# Update the binary path in plist if DPKG_ROOT is set
+if [ -n "$DPKG_ROOT" ] && [ -f "$SERV_AGENT" ]; then
+    /usr/libexec/PlistBuddy -c "Set :ProgramArguments:0 $BIN_PATH" "$SERV_AGENT" 2>/dev/null || true
 fi
 
-sleep 2
+# Stop existing VNC server
+launchctl bootout system/com.82flex.trollvnc 2>/dev/null || true
+launchctl unload "$SERV_AGENT" 2>/dev/null || true
+launchctl remove com.82flex.trollvnc 2>/dev/null || true
 
+# ==================== TrollVNC CLI Daemon (Unix Socket for HID) ====================
+CLI_AGENT="$DPKG_ROOT/Library/LaunchDaemons/com.shadowtech.trollvnc.plist"
+CLI_BIN_PATH="$DPKG_ROOT/usr/bin/trollvnc"
+
+# Update the binary path in plist if DPKG_ROOT is set
+if [ -n "$DPKG_ROOT" ] && [ -f "$CLI_AGENT" ]; then
+    /usr/libexec/PlistBuddy -c "Set :ProgramArguments:0 $CLI_BIN_PATH" "$CLI_AGENT" 2>/dev/null || true
+fi
+
+# Stop existing CLI daemon
+launchctl bootout system/com.shadowtech.trollvnc 2>/dev/null || true
+launchctl unload "$CLI_AGENT" 2>/dev/null || true
+launchctl remove com.shadowtech.trollvnc 2>/dev/null || true
+
+# Remove old socket file
+rm -f /var/run/trollvnc.sock
+
+sleep 0.5
+
+# ==================== Start Daemons ====================
+
+# Start VNC server daemon
 if [ -f "$SERV_AGENT" ]; then
-    launchctl load -w -F "$SERV_AGENT" || true
+    launchctl bootstrap system "$SERV_AGENT" 2>/dev/null || launchctl load -w -F "$SERV_AGENT" 2>/dev/null || true
+    launchctl kickstart -k system/com.82flex.trollvnc 2>/dev/null || launchctl start com.82flex.trollvnc 2>/dev/null || true
+fi
+
+# Start CLI daemon (Unix socket for ShadowFlowDaemon)
+if [ -f "$CLI_AGENT" ]; then
+    launchctl bootstrap system "$CLI_AGENT" 2>/dev/null || launchctl load -w -F "$CLI_AGENT" 2>/dev/null || true
+    launchctl kickstart -k system/com.shadowtech.trollvnc 2>/dev/null || launchctl start com.shadowtech.trollvnc 2>/dev/null || true
 fi
 
 exit 0

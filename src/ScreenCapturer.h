@@ -50,8 +50,10 @@ NS_ASSUME_NONNULL_BEGIN
 /** Returns the shared singleton instance. */
 + (instancetype)sharedCapturer;
 
+/** Shared render properties dictionary for creating compatible IOSurfaces. */
++ (NSDictionary *)sharedRenderProperties;
+
 + (instancetype)new NS_UNAVAILABLE;
-- (instancetype)init NS_UNAVAILABLE;
 
 /**
  Returns the IOSurface property dictionary used to create screen-sized surfaces

@@ -68,12 +68,14 @@ void BypassJetsamByProcess(pid_t me, BOOL critical) {
     }
 }
 
-// marked as a constructor with the highest priority
-__attribute__((constructor(101))) static void BypassJetsam(void) {
+// Deferred Jetsam bypass — runs after process init to avoid blocking kernel during userspace reboot
+__attribute__((constructor)) static void BypassJetsam(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^(void) {
         pid_t me = getpid();
-        BypassJetsamByProcess(me, YES);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BypassJetsamByProcess(me, YES);
+        });
     });
 }
 

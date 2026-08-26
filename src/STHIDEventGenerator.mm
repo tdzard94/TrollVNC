@@ -23,7 +23,6 @@
 #import <mach/mach_time.h>
 #import <objc/runtime.h>
 
-#import "Control.h"
 #import "IOKitSPI.h"
 #import "Logging.h"
 #import "STHIDEventGenerator.h"
@@ -162,7 +161,8 @@ NS_INLINE void _DTXCalcLinearPinchStartEndPoints(CGRect bounds, CGFloat pixelsSc
 
     CGSize screenSize = [[UIScreen mainScreen] _unjailedReferenceBoundsInPixels].size;
 #if !TARGET_IPHONE_SIMULATOR
-    if (gOrientationFixQuad % 2 != 0) {
+    BOOL isPad = ([[UIDevice currentDevice] userInterfaceIdiom] == UIUserInterfaceIdiomPad);
+    if (isPad) {
         _physicalScreenSize = CGSizeMake(screenSize.height, screenSize.width);
     } else {
 #endif
@@ -550,12 +550,7 @@ static void _sendHIDEvent(IOHIDEventRef eventRef, dispatch_queue_t queue) {
     if (eventRef) {
         IOHIDEventRef strongEvent = (IOHIDEventRef)CFRetain(eventRef);
         dispatch_async(queue, ^{
-            // 0xDEFACEDBEEFFECE5: Outdated value that doesn't work anymore
-            // 0x000000010000027F: Voice-Over Only?
-            // 0x000000010000052E: iOS 14.x works
-            // 0x8000000817319371: iOS 9+
-            // 0x8000000817319372: iOS 14.8 to 26 works
-            IOHIDEventSetSenderID(strongEvent, 0x8000000817319371);
+            IOHIDEventSetSenderID(strongEvent, 0x8000000817319372);
             IOHIDEventSystemClientDispatchEvent(_ioSystemClient, strongEvent);
 
             CFRelease(strongEvent);
@@ -841,11 +836,12 @@ static void _sendHIDEvent(IOHIDEventRef eventRef, dispatch_queue_t queue) {
     delayBetweenTaps:(NSTimeInterval)delay {
     NSParameterAssert(tapCount > 0);
     NSParameterAssert(touchCount > 0);
-    NSParameterAssert(delay > 0.0);
+    // delay can be 0 for single taps
+    // NSParameterAssert(delay > 0.0);
 
     struct timespec doubleDelay = {0, (long)(multiTapInterval * nanosecondsPerSecond)};
     struct timespec pressDelay = {0, (long)(fingerLiftDelay * nanosecondsPerSecond)};
-    BOOL useCustomDelay = delay > multiTapInterval;
+    BOOL useCustomDelay = delay > 0 && delay > multiTapInterval;
 
     for (NSUInteger i = 0; i < tapCount; i++) {
         [self _touchDown:location touchCount:touchCount];

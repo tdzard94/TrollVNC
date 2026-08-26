@@ -1,27 +1,21 @@
-/*
- This file is part of TrollVNC
- Copyright (c) 2025 82Flex <82flex@gmail.com> and contributors
-
- This program is free software; you can redistribute it and/or modify
- it under the terms of the GNU General Public License version 2
- as published by the Free Software Foundation.
-
- This program is distributed in the hope that it will be useful,
- but WITHOUT ANY WARRANTY; without even the implied warranty of
- MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- GNU General Public License for more details.
-
- You should have received a copy of the GNU General Public License
- along with this program. If not, see <https://www.gnu.org/licenses/>.
-*/
+//
+//  AppDelegate.m
+//  TrollVNC
+//
+//  Created by 82Flex on 9/1/25.
+//
 
 #import "AppDelegate.h"
 #import "TVNCHotspotManager.h"
 #import "TVNCServiceCoordinator.h"
 
-#ifdef THEBOOTSTRAP
+#if THEBOOTSTRAP
 #import "GitHubReleaseUpdater.h"
 #endif
+
+@interface AppDelegate ()
+
+@end
 
 @implementation AppDelegate
 
@@ -30,17 +24,13 @@
     [[TVNCServiceCoordinator sharedCoordinator] registerServiceMonitor];
     [[TVNCHotspotManager sharedManager] registerWithName:@"TrollVNC"];
 
-#ifdef THEBOOTSTRAP
+#if THEBOOTSTRAP
     // Initialize Auto Updater
     GHUpdateStrategy *updateStrategy = [[GHUpdateStrategy alloc] init];
     [updateStrategy setRepoFullName:@"OwnGoalStudio/TrollVNC"];
 
     GitHubReleaseUpdater *updater = [GitHubReleaseUpdater shared];
-#if TARGET_IPHONE_SIMULATOR
-    [updater configureWithStrategy:updateStrategy];
-#else
     [updater configureWithStrategy:updateStrategy currentVersion:@PACKAGE_VERSION];
-#endif
     [updater start];
 #endif
 

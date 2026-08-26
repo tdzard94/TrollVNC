@@ -83,8 +83,10 @@
         [rightBarButtonItems addObject:self.dismissItem];
     }
 
-    if (self.allowShare) {
-        [rightBarButtonItems addObject:self.shareItem];
+    if (@available(iOS 16, *)) {
+        if (self.allowShare) {
+            [rightBarButtonItems addObject:self.shareItem];
+        }
     }
 
     if (self.allowTrash) {
@@ -287,12 +289,7 @@
     UIActivityViewController *activityViewController =
         [[UIActivityViewController alloc] initWithActivityItems:@[ fileURL ] applicationActivities:nil];
     if (@available(iOS 16, *)) {
-        if ([activityViewController.popoverPresentationController respondsToSelector:@selector(setSourceItem:)]) {
-            activityViewController.popoverPresentationController.sourceItem = sender;
-        } else {
-            activityViewController.popoverPresentationController.barButtonItem = sender;
-            activityViewController.popoverPresentationController.sourceView = self.view;
-        }
+        activityViewController.popoverPresentationController.sourceItem = sender;
     } else {
         // Fallback on earlier versions
         activityViewController.popoverPresentationController.barButtonItem = sender;

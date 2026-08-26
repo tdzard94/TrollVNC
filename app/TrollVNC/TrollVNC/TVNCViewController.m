@@ -1,19 +1,9 @@
-/*
- This file is part of TrollVNC
- Copyright (c) 2025 82Flex <82flex@gmail.com> and contributors
-
- This program is free software; you can redistribute it and/or modify
- it under the terms of the GNU General Public License version 2
- as published by the Free Software Foundation.
-
- This program is distributed in the hope that it will be useful,
- but WITHOUT ANY WARRANTY; without even the implied warranty of
- MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- GNU General Public License for more details.
-
- You should have received a copy of the GNU General Public License
- along with this program. If not, see <https://www.gnu.org/licenses/>.
-*/
+//
+//  TVNCViewController.m
+//  TrollVNC
+//
+//  Created by 82Flex on 9/1/25.
+//
 
 #import "TVNCViewController.h"
 #import "GitHubReleaseUpdater.h"
@@ -39,7 +29,7 @@
 
     NSBundle *resBundle = [NSBundle bundleWithPath:[[NSBundle mainBundle] pathForResource:@"TrollVNCPrefs"
                                                                                    ofType:@"bundle"]];
-    self.localizationBundle = resBundle ?: [NSBundle mainBundle];
+    self.localizationBundle = resBundle;
 
     NSString *presetPath = [resBundle pathForResource:@"Managed" ofType:@"plist"];
     if (presetPath) {
@@ -153,7 +143,7 @@
         [NSString stringWithFormat:NSLocalizedStringFromTableInBundle(
                                        @"A new version %@ is available! You’re currently using v%@.", @"Localizable",
                                        self.localizationBundle, nil),
-                                   releaseVersion, [[GitHubReleaseUpdater shared] currentVersion]];
+                                   releaseVersion, @PACKAGE_VERSION];
 
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:alertTitle
                                                                    message:alertMessage

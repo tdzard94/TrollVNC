@@ -7,7 +7,7 @@
 	<key>items</key>
 	<array>
 
-		<!-- General -->
+		<!-- 0) General -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -29,7 +29,7 @@
 			<true/>
 		</dict>
 
-		<!-- Desktop Name -->
+		<!-- 1) Desktop Name -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -55,31 +55,7 @@
 			<string>alphabet</string>
 		</dict>
 
-		<!-- Bind Address -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>Bind to a specific local IP address. Leave empty to listen on all interfaces.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSEditTextCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>BindHost</string>
-			<key>label</key>
-			<string>Bind Address</string>
-			<key>placeholder</key>
-			<string>Leave empty for all interfaces</string>
-			<key>noAutoCorrect</key>
-			<true/>
-		</dict>
-
-		<!-- TCP Port -->
+		<!-- 2) TCP Port -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -109,7 +85,7 @@
 			<string>5901</string>
 		</dict>
 
-		<!-- Full-access Password -->
+		<!-- 3) Full-access Password -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -131,7 +107,7 @@
 			<string>8 characters max.</string>
 		</dict>
 
-		<!-- View-only Password -->
+		<!-- 4) View-only Password -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -153,7 +129,7 @@
 			<string>8 characters max.</string>
 		</dict>
 
-		<!-- Clipboard Sync -->
+		<!-- 5) Clipboard Sync -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -175,7 +151,7 @@
 			<true/>
 		</dict>
 
-		<!-- View-only (global) -->
+		<!-- 6) View-only (global) -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -197,7 +173,7 @@
 			<false/>
 		</dict>
 
-		<!-- User Notifications -->
+		<!-- 7.1) User Notifications -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -231,7 +207,7 @@
 			<true/>
 		</dict>
 
-		<!-- Keep-Alive (sec) -->
+		<!-- 7.2) Keep-Alive (sec) -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -241,8 +217,8 @@
 			<string>Keeps device awake only while at least one client is connected. 0 disables. Range 15–300 sec; shorter intervals may increase battery usage.</string>
 		</dict>
 		<dict>
-			<key>cellClass</key>
-			<string>TVNCSliderCell</string>
+			<key>cell</key>
+			<string>PSSliderCell</string>
 			<key>defaults</key>
 			<string>com.82flex.trollvnc</string>
 			<key>key</key>
@@ -255,11 +231,9 @@
 			<real>300.0</real>
 			<key>showValue</key>
 			<true/>
-			<key>format</key>
-			<string>%.0fs</string>
 		</dict>
 
-		<!-- Output Scale -->
+		<!-- 8) Output Scale -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -269,8 +243,8 @@
 			<string>0.1–1.0. Lower scale reduces bandwidth/CPU; 1.0 is pixel-perfect. Balance quality, latency and battery.</string>
 		</dict>
 		<dict>
-			<key>cellClass</key>
-			<string>TVNCSliderCell</string>
+			<key>cell</key>
+			<string>PSSliderCell</string>
 			<key>defaults</key>
 			<string>com.82flex.trollvnc</string>
 			<key>key</key>
@@ -283,11 +257,9 @@
 			<real>1.0</real>
 			<key>showValue</key>
 			<true/>
-			<key>format</key>
-			<string>%.2f</string>
 		</dict>
 
-		<!-- Frame Rate -->
+		<!-- 9) Frame Rate -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -311,14 +283,14 @@
 			<true/>
 		</dict>
 
-		<!-- Sync Orientation -->
+		<!-- 10) Sync Orientation -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
 			<string></string>
 			<key>footerText</key>
-			<string>Rotate the shared display to follow device orientation changes. “Orientation Offset” applies a fixed rotation for iPad models with non-standard default orientations.</string>
+			<string>Rotate the shared display to follow device orientation changes.</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -332,45 +304,8 @@
 			<key>default</key>
 			<true/>
 		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSLinkListCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>OrientationPadFix</string>
-			<key>label</key>
-			<string>Orientation Offset</string>
-			<key>detail</key>
-			<string>TVNCListItemsController</string>
-			<key>default</key>
-			<integer>0</integer>
-			<key>shortTitles</key>
-			<array>
-				<string>0°</string>
-				<string>90°</string>
-				<string>180°</string>
-				<string>270°</string>
-			</array>
-			<key>validTitles</key>
-			<array>
-				<string>Disabled</string>
-				<string>90° Clockwise</string>
-				<string>180°</string>
-				<string>270° Clockwise</string>
-			</array>
-			<key>validValues</key>
-			<array>
-				<integer>0</integer>
-				<integer>1</integer>
-				<integer>2</integer>
-				<integer>3</integer>
-			</array>
-			<key>staticTextMessage</key>
-			<string>Apply a fixed rotation offset to the captured display. Useful for iPad models with non-standard default orientations.</string>
-		</dict>
 
-		<!-- Natural Scroll Direction -->
+		<!-- 11) Natural Scroll Direction -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -392,7 +327,7 @@
 			<false/>
 		</dict>
 
-		<!-- Modifier Mapping -->
+		<!-- 12) Modifier Mapping -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -433,7 +368,7 @@
 			<string>Standard: Alt as Option, Super as Command. On macOS clients, Alt as Command (altcmd) is recommended.</string>
 		</dict>
 
-		<!-- Assistive Touch -->
+		<!-- 13) Assistive Touch -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -455,7 +390,7 @@
 			<false/>
 		</dict>
 
-		<!-- Server-Side Cursor -->
+		<!-- 14) Server-Side Cursor -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -477,7 +412,7 @@
 			<false/>
 		</dict>
 
-		<!-- Defer Window (sec) -->
+		<!-- 15) Defer Window (sec) -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -487,8 +422,8 @@
 			<string>Coalesces updates to reduce overhead. Higher values add latency; typical range 0.005–0.030.</string>
 		</dict>
 		<dict>
-			<key>cellClass</key>
-			<string>TVNCSliderCell</string>
+			<key>cell</key>
+			<string>PSSliderCell</string>
 			<key>defaults</key>
 			<string>com.82flex.trollvnc</string>
 			<key>key</key>
@@ -501,11 +436,9 @@
 			<real>0.5</real>
 			<key>showValue</key>
 			<true/>
-			<key>format</key>
-			<string>%.3fs</string>
 		</dict>
 
-		<!-- Max In-flight -->
+		<!-- 16) Max In-flight -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -515,8 +448,8 @@
 			<string>Max concurrent client encodes before dropping new frames. 0 = never drop (may increase latency under load).</string>
 		</dict>
 		<dict>
-			<key>cellClass</key>
-			<string>TVNCSliderCell</string>
+			<key>cell</key>
+			<string>PSSliderCell</string>
 			<key>defaults</key>
 			<string>com.82flex.trollvnc</string>
 			<key>key</key>
@@ -535,7 +468,7 @@
 			<true/>
 		</dict>
 
-		<!-- Tile Size (px) -->
+		<!-- 17) Tile Size (px) -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -545,8 +478,8 @@
 			<string>Dirty-detection tile size in pixels. Smaller captures finer changes but increases CPU cost.</string>
 		</dict>
 		<dict>
-			<key>cellClass</key>
-			<string>TVNCSliderCell</string>
+			<key>cell</key>
+			<string>PSSliderCell</string>
 			<key>defaults</key>
 			<string>com.82flex.trollvnc</string>
 			<key>key</key>
@@ -559,11 +492,9 @@
 			<real>128</real>
 			<key>showValue</key>
 			<true/>
-			<key>format</key>
-			<string>%.0fpx</string>
 		</dict>
 
-		<!-- Fullscreen Threshold (%) -->
+		<!-- 18) Fullscreen Threshold (%) -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -573,8 +504,8 @@
 			<string>If changed tiles exceed this percent, send a full-screen update. 0 disables dirty detection (always fullscreen).</string>
 		</dict>
 		<dict>
-			<key>cellClass</key>
-			<string>TVNCSliderCell</string>
+			<key>cell</key>
+			<string>PSSliderCell</string>
 			<key>defaults</key>
 			<string>com.82flex.trollvnc</string>
 			<key>key</key>
@@ -587,11 +518,9 @@
 			<real>100</real>
 			<key>showValue</key>
 			<true/>
-			<key>format</key>
-			<string>%.0f%%</string>
 		</dict>
 
-		<!-- Max Rects -->
+		<!-- 19) Max Rects -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -601,8 +530,8 @@
 			<string>When dirty rectangles exceed this count, collapse to a bounding box. Too high increases protocol overhead.</string>
 		</dict>
 		<dict>
-			<key>cellClass</key>
-			<string>TVNCSliderCell</string>
+			<key>cell</key>
+			<string>PSSliderCell</string>
 			<key>defaults</key>
 			<string>com.82flex.trollvnc</string>
 			<key>key</key>
@@ -617,7 +546,7 @@
 			<true/>
 		</dict>
 
-		<!-- Non-blocking Swap -->
+		<!-- 20) Non-blocking Swap -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -639,7 +568,7 @@
 			<false/>
 		</dict>
 
-		<!-- Wheel Step (px) -->
+		<!-- 21.1) Wheel Step (px) -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -649,8 +578,8 @@
 			<string>Pixels per wheel tick sent to clients. Higher = faster scroll.</string>
 		</dict>
 		<dict>
-			<key>cellClass</key>
-			<string>TVNCSliderCell</string>
+			<key>cell</key>
+			<string>PSSliderCell</string>
 			<key>defaults</key>
 			<string>com.82flex.trollvnc</string>
 			<key>key</key>
@@ -663,11 +592,9 @@
 			<real>1000.0</real>
 			<key>showValue</key>
 			<true/>
-			<key>format</key>
-			<string>%.0fpx</string>
 		</dict>
 
-		<!-- Wheel Tuning (advanced) -->
+		<!-- 21.2) Wheel Tuning (advanced) -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -691,7 +618,7 @@
 			<true/>
 		</dict>
 
-		<!-- HTTP Port (advanced) -->
+		<!-- 22) HTTP Port (advanced) -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -719,7 +646,7 @@
 			<string>0</string>
 		</dict>
 
- 		<!-- HTTP Document Root (advanced) -->
+ 		<!-- 23) HTTP Document Root (advanced) -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -743,7 +670,7 @@
 			<true/>
 		</dict>
 
-		<!-- SSL Certificate File (advanced) -->
+		<!-- 24) SSL Certificate File (advanced) -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -767,7 +694,7 @@
 			<true/>
 		</dict>
 
-		<!-- SSL Private Key File (advanced) -->
+		<!-- 25) SSL Private Key File (advanced) -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -790,16 +717,8 @@
 			<key>noAutoCorrect</key>
 			<true/>
 		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
-			<string>Generate CA…</string>
-			<key>action</key>
-			<string>generateKeys</string>
-		</dict>
 
-		<!-- Reverse Connection -->
+		<!-- 26.1) Reverse Connection -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -875,7 +794,7 @@
 			<string>0</string>
 		</dict>
 
-		<!-- Bonjour / Auto-Discovery -->
+		<!-- 26.2) Bonjour / Auto-Discovery -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -897,7 +816,7 @@
 			<true/>
 		</dict>
 
-		<!-- Log Keyboard Events (debug) -->
+		<!-- 27) Log Keyboard Events (debug) -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -919,27 +838,7 @@
 			<false/>
 		</dict>
 
-		<!-- Quick Action -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>To unblock previously blocked clients, restart the VNC service. The temporary block list is cleared on service restart.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
-			<string>Reset to Defaults</string>
-			<key>action</key>
-			<string>resetDefaults</string>
-			<key>isDestructive</key>
-			<true/>
-		</dict>
-
-		<!-- Source Code -->
+		<!-- Source code section -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
