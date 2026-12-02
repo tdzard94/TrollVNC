@@ -23,4 +23,9 @@ if [ ! -f "$BINARY" ]; then
     BINARY=".theos/obj/iphone_simulator/trollvncserver"
 fi
 
-xcrun simctl spawn "$REAL_SIMULATOR_ID" "$BINARY" -C off -U on -O on -M altcmd
+SERVER_ARGS=("$@")
+if [ "$#" -eq 0 ]; then
+    SERVER_ARGS=(-C off -U on -O on -M altcmd)
+fi
+
+xcrun simctl spawn "$REAL_SIMULATOR_ID" "$BINARY" "${SERVER_ARGS[@]}"
