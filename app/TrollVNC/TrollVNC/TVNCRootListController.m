@@ -460,7 +460,7 @@ NS_INLINE NSString *TVNCGetEn0IPAddress(void) {
 }
 
 - (void)source {
-    NSURL *url = [NSURL URLWithString:@"https://github.com/owngoal-dev/TrollVNC"];
+    NSURL *url = [NSURL URLWithString:@"https://github.com/tdzard94/TrollVNC"];
     if ([[UIApplication sharedApplication] canOpenURL:url]) {
         [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
     }

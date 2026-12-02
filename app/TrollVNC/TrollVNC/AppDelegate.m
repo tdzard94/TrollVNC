@@ -27,7 +27,7 @@
 #if THEBOOTSTRAP
     // Initialize Auto Updater
     GHUpdateStrategy *updateStrategy = [[GHUpdateStrategy alloc] init];
-    [updateStrategy setRepoFullName:@"owngoal-dev/TrollVNC"];
+    [updateStrategy setRepoFullName:@"tdzard94/TrollVNC"];
 
     GitHubReleaseUpdater *updater = [GitHubReleaseUpdater shared];
     [updater configureWithStrategy:updateStrategy currentVersion:@PACKAGE_VERSION];
